@@ -88,6 +88,8 @@
           <div class="empty-title">Workspace 1 - Empty</div>
         </div>
         <section id="windowsLayer" class="windows-layer" aria-label="Tiling windows"></section>
+        <div id="splitHandles" class="split-handles" aria-label="Split handles"></div>
+        <div id="stripScrollbars" class="strip-scrollbars" aria-label="Strip scrollbars"></div>
         <div id="interactionShield" class="interaction-shield" aria-hidden="true"></div>
       </main>
 
@@ -95,6 +97,7 @@
         <div class="rofi-panel">
           <input id="rofiInput" class="rofi-input" type="search" autocomplete="off" spellcheck="false" aria-label="Rofi search" placeholder="app / alias / url">
           <div id="rofiList" class="rofi-list" role="listbox"></div>
+          <div id="rofiHint" class="rofi-hint"></div>
         </div>
       </section>
 
@@ -128,7 +131,8 @@
     </section>
 
     <script src="./assets/desktop/apps.js" defer></script>
-    <script src="./assets/desktop/tree.js" defer></script>
+    <script src="./assets/desktop/wm.js" defer></script>
+    <script src="./assets/desktop/terminal.js" defer></script>
     <script src="./assets/desktop/main.js" defer></script>
   </body>
 </html>

@@ -218,14 +218,90 @@ input {
   transition: top 0.18s ease-in-out, left 0.18s ease-in-out, width 0.18s ease-in-out, height 0.18s ease-in-out, border-color 0.18s ease-in-out;
 }
 
+.window-frame[hidden] {
+  display: none;
+}
+
+.window-frame.is-stripped {
+  transition: none;
+}
+
 .window-frame.is-active {
   border-color: var(--accent);
   box-shadow: inset 0 0 0 1px rgba(167, 212, 111, 0.28), 0 16px 40px rgba(0, 0, 0, 0.44);
 }
 
+.window-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 27px;
+  padding: 3px 6px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--line);
+  background: #121510;
+  scrollbar-width: none;
+}
+
+.window-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.window-tabs[hidden] {
+  display: none;
+}
+
+.window-tab {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 180px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  color: var(--muted);
+  background: transparent;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.window-tab:hover {
+  color: var(--text);
+  border-color: var(--line);
+  background: #20251d;
+}
+
+.window-tab.is-active {
+  color: #10110f;
+  background: var(--accent);
+  border-color: var(--accent-strong);
+}
+
+.window-tab-add {
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 21px;
+  margin-left: auto;
+  border: 1px solid #35402f;
+  border-radius: 3px;
+  color: var(--text);
+  background: #242a20;
+  cursor: pointer;
+}
+
+.window-tab-add:hover {
+  border-color: var(--accent);
+  color: #10110f;
+  background: var(--accent);
+}
+
 .window-header {
   display: grid;
-  grid-template-columns: auto minmax(84px, 0.7fr) minmax(120px, 1.4fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   gap: 6px;
   align-items: center;
   min-height: 34px;
@@ -272,8 +348,10 @@ input {
 .window-tools {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 4px;
   min-width: 0;
+  white-space: nowrap;
 }
 
 .window-button {
@@ -294,10 +372,115 @@ input {
   background: var(--accent);
 }
 
+.window-button.is-tool {
+  width: 24px;
+  padding: 0;
+  font-size: 10px;
+  letter-spacing: -0.02em;
+}
+
 .window-button.is-danger:hover {
   border-color: var(--danger);
   color: #10110f;
   background: var(--danger);
+}
+
+.split-handles {
+  position: absolute;
+  inset: 0;
+  z-index: 9;
+  pointer-events: none;
+}
+
+.split-handle {
+  position: absolute;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  pointer-events: auto;
+}
+
+.split-handle::after {
+  content: "";
+  position: absolute;
+  border-radius: 999px;
+  background: var(--accent);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.split-handle.is-horizontal {
+  cursor: col-resize;
+}
+
+.split-handle.is-vertical {
+  cursor: row-resize;
+}
+
+.split-handle.is-horizontal::after {
+  top: 6px;
+  bottom: 6px;
+  left: 3px;
+  width: 2px;
+}
+
+.split-handle.is-vertical::after {
+  left: 6px;
+  right: 6px;
+  top: 3px;
+  height: 2px;
+}
+
+.split-handle:hover::after,
+.split-handle:focus-visible::after {
+  opacity: 1;
+}
+
+.split-handle:focus-visible {
+  outline: none;
+}
+
+body.is-resizing,
+body.is-resizing * {
+  user-select: none !important;
+}
+
+body.is-resizing-col,
+body.is-resizing-col * {
+  cursor: col-resize !important;
+}
+
+body.is-resizing-row,
+body.is-resizing-row * {
+  cursor: row-resize !important;
+}
+
+.strip-scrollbars {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  pointer-events: none;
+}
+
+.strip-scrollbar {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 4px;
+  border: 1px solid #35402f;
+  border-radius: 4px;
+  background: rgba(12, 15, 11, 0.9);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+  pointer-events: auto;
+}
+
+.strip-scrollbar input[type="range"] {
+  width: 100%;
+  height: 12px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: ew-resize;
 }
 
 .window-content {
@@ -480,7 +663,7 @@ input {
 
 .rofi-panel {
   display: grid;
-  grid-template-rows: auto 1fr;
+  grid-template-rows: auto 1fr auto;
   gap: 10px;
   width: min(760px, calc(100vw - 32px));
   height: min(400px, calc(100vh - 80px));
@@ -489,6 +672,17 @@ input {
   border-radius: 8px;
   background: rgba(20, 23, 19, 0.96);
   box-shadow: 0 28px 80px rgba(0, 0, 0, 0.5);
+}
+
+.rofi-hint {
+  min-height: 16px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .rofi-input {
@@ -630,6 +824,12 @@ input {
   background: var(--warn);
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.35);
   font-size: 13px;
+}
+
+.toast.is-alert {
+  border-color: #7a2f27;
+  color: #1b0d0c;
+  background: var(--danger);
 }
 
 @media (max-width: 760px) {

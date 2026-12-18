@@ -8,7 +8,7 @@
       title: "Terminal",
       appType: "terminal",
       aliases: ["shell", "console", "term", "default"],
-      singleton: true,
+      reuseOnActivate: true,
       icon: ">_",
       kind: "terminal"
     },
@@ -17,7 +17,7 @@
       title: "Blog",
       appType: "browser",
       aliases: ["notes", "随想", "日志", "tsuki"],
-      singleton: true,
+      reuseOnActivate: true,
       icon: icon("blog.png"),
       kind: "iframe",
       iframeUrl: local("./blog/index.html")
@@ -27,7 +27,7 @@
       title: "Bio",
       appType: "browser",
       aliases: ["biology", "生物", "course"],
-      singleton: true,
+      reuseOnActivate: true,
       icon: icon("bio.png"),
       kind: "iframe",
       iframeUrl: local("./bio/index.html")
@@ -37,7 +37,7 @@
       title: "Radio BD8AFN",
       appType: "browser",
       aliases: ["qrz", "ham", "bd8afn", "radio"],
-      singleton: true,
+      reuseOnActivate: true,
       icon: icon("Analogue-Antenna.png"),
       kind: "iframe",
       iframeUrl: local("./radio/index.html")
@@ -47,7 +47,7 @@
       title: "Steam",
       appType: "browser",
       aliases: ["game", "profile", "slchy steam"],
-      singleton: true,
+      reuseOnActivate: true,
       icon: icon("steam.png"),
       kind: "iframe",
       iframeUrl: "https://web.archive.org/web/20260521141008/https://steamcommunity.com/id/slchy/"
@@ -57,7 +57,7 @@
       title: "Bangumi",
       appType: "browser",
       aliases: ["anime", "番组", "bgm"],
-      singleton: true,
+      reuseOnActivate: true,
       icon: icon("bangumi.png"),
       kind: "iframe",
       iframeUrl: "https://bangumi.tv/user/slchy"
@@ -67,7 +67,7 @@
       title: "Bilibili",
       appType: "browser",
       aliases: ["b站", "video", "space"],
-      singleton: true,
+      reuseOnActivate: true,
       icon: icon("bilibili.png"),
       kind: "iframe",
       iframeUrl: "https://space.bilibili.com/103111730"
@@ -77,7 +77,7 @@
       title: "Main Site",
       appType: "browser",
       aliases: ["slchy", "main", "homepage"],
-      singleton: true,
+      reuseOnActivate: true,
       icon: "MS",
       kind: "iframe",
       iframeUrl: "https://slchy.com"
@@ -87,7 +87,7 @@
       title: "Mail",
       appType: "settings",
       aliases: ["email", "contact", "联系"],
-      singleton: false,
+      reuseOnActivate: false,
       icon: icon("mail.png"),
       kind: "external",
       externalUrl: "mailto:213020167@scujcc.edu.cn"

@@ -1,39 +1,37 @@
 (function () {
   const Apps = window.DesktopApps;
-  const Tree = window.TilingTree;
+  const Terminal = window.DesktopTerminal;
   const WORKSPACE_COUNT = 9;
   const MIN_WINDOW_WIDTH = 180;
   const MIN_WINDOW_HEIGHT = 120;
+  const TOAST_TICK_MS = 200;
+  const DESKTOP_STORAGE_KEY = "tozz-desktop:v1";
+  const SAVE_DEBOUNCE_MS = 200;
+  const MAX_PERSISTED_TERMINAL_LINES = 200;
   const SITE_HOST_ALIASES = new Set(["moe.st", "www.moe.st", "tsuki.su", "www.tsuki.su"]);
-  const TERMINAL_OPEN_APP_IDS = new Set([
-    "blog",
-    "bio",
-    "radio"
-  ]);
 
-  const state = {
-    workspaces: {},
-    workspaceFocus: {},
-    currentWorkspace: 1,
-    activeWindowId: null,
-    nextSplitDirection: "horizontal",
-    rofiOpen: false,
-    rofiQuery: "",
-    rofiSelectedIndex: 0
-  };
-
+  let core = null;
+  let view = null;
+  const windows = new Map();
   const elements = {};
   const windowElements = new Map();
+  const stripScrollbarElements = new Map();
+  const splitHandleElements = new Map();
+  const splitHandleStates = new Map();
+  const lastFocusedOrder = new Map();
+  let lastActiveWindowId = null;
+  let focusClock = 0;
+  let splitDrag = null;
   let shieldTimer = 0;
+  let rofiOpen = false;
+  let rofiMode = "launch";
+  let rofiTargetWindowId = null;
   let idCounter = 0;
+  let bootReady = false;
+  let saveTimer = 0;
 
-  function setup() {
+  function initElements() {
     document.documentElement.classList.add("js-booted");
-    for (let index = 1; index <= WORKSPACE_COUNT; index += 1) {
-      state.workspaces[index] = null;
-      state.workspaceFocus[index] = null;
-    }
-
     elements.workspaceBar = document.getElementById("workspaceBar");
     elements.windowTitle = document.getElementById("windowTitle");
     elements.appsButton = document.getElementById("appsButton");
@@ -45,20 +43,183 @@
     elements.desktop = document.getElementById("desktop");
     elements.emptyState = document.getElementById("emptyState");
     elements.windowsLayer = document.getElementById("windowsLayer");
+    elements.splitHandles = document.getElementById("splitHandles");
+    elements.stripScrollbars = document.getElementById("stripScrollbars");
     elements.interactionShield = document.getElementById("interactionShield");
     elements.rofiOverlay = document.getElementById("rofiOverlay");
     elements.rofiInput = document.getElementById("rofiInput");
     elements.rofiList = document.getElementById("rofiList");
+    elements.rofiHint = document.getElementById("rofiHint");
     elements.toastRegion = document.getElementById("toastRegion");
-
-    bindEvents();
-    startSystemStatus();
-    render();
-    launchApp(Apps.getApp(Apps.DEFAULT_APP_ID), { forceNew: true, silent: true });
-    openDeepLink();
   }
 
-  // ?app=<iframe app id>&path=/same-origin/path/ opens that app window at the path.
+  async function boot() {
+    initElements();
+    try {
+      core = await window.TozzWm.load();
+    } catch (error) {
+      document.documentElement.classList.remove("js-booted");
+      elements.windowTitle.textContent = "tozz-wm unavailable";
+      console.error("tozz-wm wasm failed to load", error);
+      return;
+    }
+    core.init({ workspaces: WORKSPACE_COUNT, viewport: viewportPayload() });
+    core.rofiSetCatalog(Apps.APP_REGISTRY.map((app) => ({
+      id: app.id,
+      label: app.title,
+      keywords: app.aliases || [],
+      payload: app.id,
+    })));
+    bindEvents();
+    startSystemStatus();
+    setInterval(expireToasts, TOAST_TICK_MS);
+    const restored = restoreDesktop();
+    if (!restored) {
+      launchApp(Apps.getApp(Apps.DEFAULT_APP_ID), { intent: "open", placement: "split", silent: true });
+    }
+    render();
+    openDeepLink();
+    bootReady = true;
+    scheduleSaveDesktop();
+    window.addEventListener("pagehide", saveDesktopNow);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") saveDesktopNow();
+    });
+  }
+
+  function restoreDesktop() {
+    let data;
+    try {
+      const raw = localStorage.getItem(DESKTOP_STORAGE_KEY);
+      if (!raw) return false;
+      data = JSON.parse(raw);
+    } catch (error) {
+      clearDesktopStorage();
+      return false;
+    }
+    if (!data || data.version !== 1 || !data.snapshot || !Array.isArray(data.windows)) {
+      clearDesktopStorage();
+      return false;
+    }
+    const records = new Map();
+    for (const item of data.windows) {
+      if (!item || typeof item.window_id !== "string" || !item.window_id) continue;
+      const payload = normalizeStoredWindow(item);
+      if (payload) records.set(item.window_id, payload);
+    }
+    try {
+      const result = core.restore({
+        viewport: viewportPayload(),
+        snapshot: data.snapshot,
+        windows: [...records.entries()].map(([windowId, payload]) => ({
+          window_id: windowId,
+          title: payload.title,
+        })),
+      });
+      windows.clear();
+      lastFocusedOrder.clear();
+      lastActiveWindowId = null;
+      for (const windowId of result.windowIds || []) {
+        const payload = records.get(windowId);
+        if (payload) windows.set(windowId, payload);
+      }
+      if (windows.size !== (result.windowIds || []).length) {
+        throw new Error("restored window payloads are incomplete");
+      }
+      return true;
+    } catch (error) {
+      console.warn("tozz-wm desktop restore rejected", error);
+      clearDesktopStorage();
+      windows.clear();
+      lastFocusedOrder.clear();
+      lastActiveWindowId = null;
+      try {
+        core.init({ workspaces: WORKSPACE_COUNT, viewport: viewportPayload() });
+        core.rofiSetCatalog(Apps.APP_REGISTRY.map((app) => ({
+          id: app.id,
+          label: app.title,
+          keywords: app.aliases || [],
+          payload: app.id,
+        })));
+      } catch (resetError) {
+        console.error("tozz-wm reset after failed restore failed", resetError);
+      }
+      return false;
+    }
+  }
+
+  function normalizeStoredWindow(item) {
+    if (typeof item.appId !== "string" || typeof item.title !== "string") return null;
+    const iframeUrl = sanitizeStoredUrl(item.iframeUrl);
+    return {
+      title: item.title,
+      appId: item.appId,
+      appType: typeof item.appType === "string" ? item.appType : "browser",
+      icon: typeof item.icon === "string" ? item.icon : "AP",
+      iframeUrl,
+      externalUrl: "",
+      terminalLines: Array.isArray(item.terminalLines) ? item.terminalLines.filter((line) => line && typeof line === "object") : [],
+      terminalCwd: typeof item.terminalCwd === "string" ? item.terminalCwd : "/",
+      terminalRevision: 0,
+    };
+  }
+
+  function sanitizeStoredUrl(rawUrl) {
+    if (typeof rawUrl !== "string" || !rawUrl) return "";
+    try {
+      const parsed = new URL(rawUrl, window.location.href);
+      if (!["http:", "https:", "file:"].includes(parsed.protocol)) return "";
+      return rawUrl;
+    } catch (error) {
+      return "";
+    }
+  }
+
+  function serializeWindowPayload(windowId, payload) {
+    return {
+      window_id: windowId,
+      title: payload.title,
+      appId: payload.appId,
+      appType: payload.appType,
+      icon: payload.icon,
+      iframeUrl: payload.iframeUrl || "",
+      terminalCwd: payload.terminalCwd || "/",
+      terminalLines: Array.isArray(payload.terminalLines)
+        ? payload.terminalLines.slice(-MAX_PERSISTED_TERMINAL_LINES)
+        : [],
+    };
+  }
+
+  function scheduleSaveDesktop() {
+    if (!bootReady || !core) return;
+    clearTimeout(saveTimer);
+    saveTimer = window.setTimeout(saveDesktopNow, SAVE_DEBOUNCE_MS);
+  }
+
+  function saveDesktopNow() {
+    if (!bootReady || !core) return;
+    clearTimeout(saveTimer);
+    try {
+      const snapshot = core.snapshot();
+      const records = [...windows.entries()].map(([windowId, payload]) => serializeWindowPayload(windowId, payload));
+      localStorage.setItem(DESKTOP_STORAGE_KEY, JSON.stringify({
+        version: 1,
+        snapshot,
+        windows: records,
+      }));
+    } catch (error) {
+      console.warn("tozz-wm desktop snapshot failed", error);
+    }
+  }
+
+  function clearDesktopStorage() {
+    try {
+      localStorage.removeItem(DESKTOP_STORAGE_KEY);
+    } catch (error) {
+      // Storage may be unavailable in private contexts.
+    }
+  }
+
   function openDeepLink() {
     const params = new URLSearchParams(window.location.search);
     const app = Apps.APP_REGISTRY.find((item) => item.id === params.get("app"));
@@ -70,11 +231,15 @@
 
   function bindEvents() {
     window.addEventListener("keydown", handleGlobalKeydown, true);
-    window.addEventListener("resize", render);
+    window.addEventListener("resize", syncViewport);
     window.addEventListener("online", updateNetworkStatus);
     window.addEventListener("offline", updateNetworkStatus);
+    window.addEventListener("pointermove", handleSplitPointerMove, { passive: false });
+    window.addEventListener("pointerup", handleSplitPointerUp);
+    window.addEventListener("pointercancel", handleSplitPointerUp);
     window.addEventListener("blur", () => {
-      if (!state.rofiOpen) activateShield(700);
+      if (splitDrag) finishSplitDrag();
+      if (!rofiOpen) activateShield(700);
     });
 
     elements.workspaceBar.addEventListener("click", (event) => {
@@ -82,10 +247,12 @@
       if (!button) return;
       switchWorkspace(Number(button.dataset.workspace));
     });
-    elements.appsButton.addEventListener("click", openRofi);
+
+    elements.appsButton.addEventListener("click", () => openRofi("launch"));
     elements.helpButton.addEventListener("click", openHelpTerminal);
 
     elements.windowsLayer.addEventListener("mousedown", (event) => {
+      if (event.target.closest("[data-action]")) return;
       const frame = event.target.closest(".window-frame");
       if (!frame) return;
       focusWindow(frame.dataset.windowId);
@@ -94,28 +261,78 @@
     elements.windowsLayer.addEventListener("click", handleWindowClick);
     elements.windowsLayer.addEventListener("submit", handleWindowSubmit);
     elements.windowsLayer.addEventListener("keydown", handleTerminalKeydown);
+    elements.windowsLayer.addEventListener("wheel", handleStripWheel, { passive: false });
 
-    elements.interactionShield.addEventListener("click", () => {
-      deactivateShield();
-      elements.desktop.focus();
-    });
+    if (elements.stripScrollbars) {
+      elements.stripScrollbars.addEventListener("input", (event) => {
+        const input = event.target.closest ? event.target.closest("input[data-strip-id]") : null;
+        if (!input || !core) return;
+        try {
+          core.setStripScroll(input.dataset.stripId, Number(input.value));
+        } catch (error) {
+          return;
+        }
+        render();
+      });
+    }
 
     elements.rofiOverlay.addEventListener("mousedown", (event) => {
       if (event.target === elements.rofiOverlay) closeRofi();
     });
-    elements.rofiInput.addEventListener("input", () => {
-      state.rofiQuery = elements.rofiInput.value;
-      state.rofiSelectedIndex = 0;
-      renderRofiList();
-    });
+
+    elements.rofiInput.addEventListener("input", rofiQueryChanged);
     elements.rofiInput.addEventListener("keydown", handleRofiKeydown);
+
     elements.rofiList.addEventListener("click", (event) => {
       const row = event.target.closest("[data-rofi-index]");
       if (!row) return;
-      state.rofiSelectedIndex = Number(row.dataset.rofiIndex);
-      chooseRofiSelection();
+      core.rofiSelectIndex(Number(row.dataset.rofiIndex));
+      chooseRofiSelection({ newInstance: event.ctrlKey || event.metaKey || event.shiftKey });
     });
   }
+
+  function generateId(prefix) {
+    idCounter += 1;
+    return `${prefix}-${Date.now().toString(36)}-${idCounter.toString(36)}`;
+  }
+
+  function isMobileLayout() {
+    return window.matchMedia("(max-width: 760px)").matches;
+  }
+
+  function getDesktopRect() {
+    return {
+      x: 0,
+      y: 0,
+      width: Math.max(1, elements.desktop.clientWidth || window.innerWidth),
+      height: Math.max(1, elements.desktop.clientHeight || window.innerHeight - 32),
+    };
+  }
+
+  function viewportPayload() {
+    const rect = getDesktopRect();
+    return {
+      x: rect.x,
+      y: rect.y,
+      width: rect.width,
+      height: rect.height,
+      min_width: MIN_WINDOW_WIDTH,
+      min_height: MIN_WINDOW_HEIGHT,
+      mode: isMobileLayout() ? "single" : "tiling",
+    };
+  }
+
+  function syncViewport() {
+    if (!core) return;
+    try {
+      core.setViewport(viewportPayload());
+    } catch (error) {
+      console.error("tozz-wm setViewport failed", error);
+    }
+    render();
+  }
+
+  // ---- 系统状态栏（宿主时钟/网络/电池；布局与工作区来自 Polybar） ----
 
   function startSystemStatus() {
     updateClock();
@@ -129,11 +346,11 @@
     const value = [
       now.getFullYear(),
       pad(now.getMonth() + 1),
-      pad(now.getDate())
+      pad(now.getDate()),
     ].join("-") + " " + [
       pad(now.getHours()),
       pad(now.getMinutes()),
-      pad(now.getSeconds())
+      pad(now.getSeconds()),
     ].join(":");
     elements.clock.textContent = value;
     elements.clock.dateTime = now.toISOString();
@@ -169,8 +386,14 @@
     });
   }
 
+  // ---- 宿主输入（按键/点击；窗口状态由 tozz-wm 裁决） ----
+
+  function activeWindowId() {
+    return view ? view.active_window : null;
+  }
+
   function handleGlobalKeydown(event) {
-    if (state.rofiOpen) {
+    if (rofiOpen) {
       if (event.key === "Escape") {
         event.preventDefault();
         closeRofi();
@@ -197,15 +420,19 @@
     if (!event.shiftKey) return;
 
     const handled = {
-      enter: () => launchApp(Apps.getApp("terminal"), { forceNew: true }),
-      f: openRofi,
-      q: () => killWindow(state.activeWindowId),
+      enter: () => launchApp(Apps.getApp("terminal"), { intent: "open", placement: "split" }),
+      f: () => openRofi("launch"),
+      t: () => openRofi("tab"),
+      s: () => openRofi("strip"),
+      q: () => killWindow(activeWindowId()),
       g: () => setSplitDirection("horizontal"),
       v: () => setSplitDirection("vertical"),
       h: () => focusByDirection("left"),
       l: () => focusByDirection("right"),
       j: () => focusByDirection("down"),
-      k: () => focusByDirection("up")
+      k: () => focusByDirection("up"),
+      ",": () => cycleActiveTab(-1),
+      ".": () => cycleActiveTab(1),
     }[key];
 
     if (!handled) return;
@@ -224,7 +451,7 @@
       moveRofiCursor(-1);
     } else if (event.key === "Enter") {
       event.preventDefault();
-      chooseRofiSelection();
+      chooseRofiSelection({ newInstance: event.ctrlKey || event.metaKey });
     } else if (event.key === "Escape") {
       event.preventDefault();
       closeRofi();
@@ -242,6 +469,15 @@
     if (action === "close-window") {
       event.preventDefault();
       killWindow(windowId);
+    } else if (action === "focus-tab") {
+      event.preventDefault();
+      focusWindow(actionElement.dataset.windowId);
+    } else if (action === "open-tab") {
+      event.preventDefault();
+      openRofi("tab", actionElement.dataset.windowId || windowId);
+    } else if (action === "open-strip") {
+      event.preventDefault();
+      openRofi("strip", actionElement.dataset.windowId || windowId);
     } else if (action === "launch-app") {
       event.preventDefault();
       launchApp(Apps.getApp(actionElement.dataset.appId));
@@ -258,287 +494,337 @@
       if (!frame || !input) return;
       const command = input.value;
       input.value = "";
-      executeTerminalCommand(frame.dataset.windowId, command);
+      Terminal.execute(terminalContext, frame.dataset.windowId, command);
     }
   }
 
-  function generateId(prefix) {
-    idCounter += 1;
-    return `${prefix}-${Date.now().toString(36)}-${idCounter.toString(36)}`;
+  async function handleTerminalKeydown(event) {
+    if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const input = event.target.closest ? event.target.closest(".terminal-input") : null;
+    if (!input) return;
+    event.preventDefault();
+    const frame = input.closest(".window-frame");
+    const windowId = frame ? frame.dataset.windowId : "";
+    if (!windowId) return;
+    const result = await Terminal.complete(terminalContext, windowId, input.value);
+    if (!result) return;
+    if (typeof result.value === "string" && input.isConnected) input.value = result.value;
+    if (result.lines) appendTerminalLines(windowId, result.lines);
   }
 
-  function getCurrentRoot() {
-    return state.workspaces[state.currentWorkspace];
-  }
+  // ---- 应用生命周期（业务载荷在宿主；窗口树/焦点/最小尺寸在 tozz-wm） ----
 
-  function setCurrentRoot(root) {
-    state.workspaces[state.currentWorkspace] = root;
-  }
-
-  function getDesktopRect() {
+  function createWindowPayload(app) {
     return {
-      x: 0,
-      y: 0,
-      width: Math.max(1, elements.desktop.clientWidth || window.innerWidth),
-      height: Math.max(1, elements.desktop.clientHeight || window.innerHeight - 32)
-    };
-  }
-
-  function getLayouts(root) {
-    const rect = getDesktopRect();
-    if (isMobileLayout()) {
-      const activeWindow = Tree.findWindow(root, state.activeWindowId);
-      const fallbackWindow = Tree.collectWindows(root)[0];
-      const focusedWindow = activeWindow || fallbackWindow;
-      return focusedWindow ? [{ node: focusedWindow, rect }] : [];
-    }
-    return Tree.calculateLayout(root, rect);
-  }
-
-  function isMobileLayout() {
-    return window.matchMedia("(max-width: 760px)").matches;
-  }
-
-  function respectsMinimumSize(root) {
-    const layouts = getLayouts(root);
-    if (layouts.length <= 1) return true;
-    return layouts.every((item) => item.rect.width >= MIN_WINDOW_WIDTH && item.rect.height >= MIN_WINDOW_HEIGHT);
-  }
-
-  function createWindowFromApp(app) {
-    return {
-      id: generateId("win"),
-      type: "window",
-      parentId: null,
-      weight: 1,
       title: app.title,
       appId: app.id,
       appType: app.appType,
       icon: app.icon,
       iframeUrl: app.iframeUrl || "",
       externalUrl: app.externalUrl || "",
-      terminalLines: app.kind === "terminal" ? getInitialTerminalLines() : [],
+      terminalLines: app.kind === "terminal" ? Terminal.initialLines() : [],
       terminalCwd: "/",
-      terminalRevision: 0
+      terminalRevision: 0,
     };
+  }
+
+  function stripColumnWidth() {
+    const rect = getDesktopRect();
+    return Math.round(Math.max(260, Math.min(420, rect.width * 0.34)));
+  }
+
+  function findReusableAppWindow(app) {
+    let windowIds = [];
+    try {
+      windowIds = core.windowsForApp(app.appType, app.id) || [];
+    } catch (error) {
+      windowIds = [];
+    }
+    const candidates = [];
+    for (const windowId of windowIds) {
+      if (!windows.has(windowId)) continue;
+      let info = null;
+      try {
+        info = core.findWindow(windowId);
+      } catch (error) {
+        info = null;
+      }
+      if (!info || !info.found) continue;
+      candidates.push({
+        id: windowId,
+        workspace: info.workspace,
+        order: lastFocusedOrder.get(windowId) || 0,
+      });
+    }
+    if (!candidates.length) return null;
+    const currentWorkspace = view ? view.current_workspace : null;
+    const inCurrent = candidates.filter((candidate) => candidate.workspace === currentWorkspace);
+    const pool = inCurrent.length ? inCurrent : candidates;
+    pool.sort((a, b) => b.order - a.order);
+    return pool[0];
   }
 
   function launchApp(app, options) {
     const settings = options || {};
-    if (!app) return;
+    if (!app) return null;
+    const placement = settings.placement === "tab" || settings.placement === "strip" ? settings.placement : "split";
+    const intent = settings.intent === "open" ? "open" : "activate";
+    const target = settings.target || activeWindowId();
 
     if (app.kind === "external") {
       window.open(app.externalUrl, "_blank", "noopener");
       if (!settings.silent) showToast(`${app.title} opened externally`);
-      return;
-    }
-
-    if (!settings.forceNew && app.singleton !== false) {
-      const existing = findWindowByAppId(app.id);
-      if (existing) {
-        focusWorkspaceWindow(existing.workspace, existing.windowNode.id);
-        if (!settings.silent) showToast(`${app.title} focused`);
-        return existing.windowNode.id;
-      }
-    }
-
-    const root = getCurrentRoot();
-    const newWindow = createWindowFromApp(app);
-    let nextRoot = null;
-
-    if (!root) {
-      nextRoot = newWindow;
-    } else {
-      const activeId = state.activeWindowId || firstWindowId(root);
-      nextRoot = Tree.insertWindow(root, activeId, newWindow, state.nextSplitDirection, () => generateId("split"));
-    }
-
-    if (!respectsMinimumSize(nextRoot)) {
-      showToast("Screen space insufficient");
       return null;
     }
 
-    setCurrentRoot(nextRoot);
-    focusWindow(newWindow.id, { renderNow: false });
+    if (placement !== "split") {
+      if (isMobileLayout()) {
+        showToast("Available on desktop layout", "alert");
+        return null;
+      }
+      if (!target) {
+        showToast("No active window", "alert");
+        return null;
+      }
+    }
+
+    if (placement === "split" && intent === "activate" && app.reuseOnActivate !== false) {
+      const existing = findReusableAppWindow(app);
+      if (existing) {
+        focusWorkspaceWindow(existing.workspace, existing.id);
+        if (!settings.silent) showToast(`${app.title} focused`);
+        return existing.id;
+      }
+    }
+
+    let windowId;
+    try {
+      if (placement === "tab") {
+        windowId = core.openTab({
+          target,
+          title: app.title,
+          appType: app.appType,
+          appId: app.id,
+        });
+      } else if (placement === "strip") {
+        windowId = core.openStripWindow({
+          target,
+          title: app.title,
+          appType: app.appType,
+          appId: app.id,
+          columnWidth: stripColumnWidth(),
+          share: true,
+        });
+      } else {
+        windowId = core.openWindow({ title: app.title, appType: app.appType, appId: app.id });
+      }
+    } catch (error) {
+      if (error.code === "screen_space") {
+        showToast("Screen space insufficient", "alert");
+        return null;
+      }
+      if (error.code === "window_not_found" || error.code === "window_not_visible") {
+        showToast("No active window", "alert");
+        return null;
+      }
+      console.error("tozz-wm open failed", error);
+      return null;
+    }
+    windows.set(windowId, createWindowPayload(app));
     render();
-    return newWindow.id;
+    return windowId;
   }
 
-  function spawnCustomUrl(rawUrl) {
+  function spawnCustomUrl(rawUrl, placement, target) {
     const url = normalizeUserUrl(rawUrl);
     if (!url) return;
-    const parsed = new URL(url, window.location.href);
+    let parsed;
+    try {
+      parsed = new URL(url, window.location.href);
+    } catch (error) {
+      showToast("Invalid URL", "alert");
+      return;
+    }
+    const targetPlacement = placement === "tab" || placement === "strip" ? placement : "split";
     launchApp({
       id: `url-${generateId("custom")}`,
       title: parsed.hostname || parsed.pathname || "Browser",
       appType: "browser",
       aliases: [parsed.href],
-      singleton: false,
+      reuseOnActivate: false,
       icon: "URL",
       kind: "iframe",
-      iframeUrl: parsed.href
-    }, { forceNew: true });
+      iframeUrl: parsed.href,
+    }, { intent: "open", placement: targetPlacement, target });
   }
 
-  function renderIcon(container, iconValue, fallback) {
-    const value = iconValue || fallback || "AP";
-    container.replaceChildren();
-    if (/^(https?:)?\/\//i.test(value) || value.startsWith("./") || value.startsWith("/")) {
-      const image = document.createElement("img");
-      image.src = value;
-      image.alt = "";
-      image.loading = "lazy";
-      image.decoding = "async";
-      container.appendChild(image);
-      return;
+  function killWindow(windowId) {
+    if (!windowId) return;
+    let closed = false;
+    try {
+      closed = core.closeWindow(windowId);
+    } catch (error) {
+      closed = false;
     }
-    container.textContent = value;
-  }
-
-  function findWindowByAppId(appId) {
-    for (let workspace = 1; workspace <= WORKSPACE_COUNT; workspace += 1) {
-      const found = Tree.collectWindows(state.workspaces[workspace]).find((node) => node.appId === appId);
-      if (found) return { workspace, windowNode: found };
-    }
-    return null;
-  }
-
-  function findWindowEverywhere(windowId) {
-    for (let workspace = 1; workspace <= WORKSPACE_COUNT; workspace += 1) {
-      const windowNode = Tree.findWindow(state.workspaces[workspace], windowId);
-      if (windowNode) return { workspace, windowNode };
-    }
-    return null;
-  }
-
-  function focusWorkspaceWindow(workspace, windowId) {
-    state.currentWorkspace = workspace;
-    state.workspaceFocus[workspace] = windowId;
-    state.activeWindowId = windowId;
+    if (!closed) return;
+    windows.delete(windowId);
+    lastFocusedOrder.delete(windowId);
     render();
-    activateShield();
   }
 
   function focusWindow(windowId, options) {
     if (!windowId) return;
-    state.activeWindowId = windowId;
-    state.workspaceFocus[state.currentWorkspace] = windowId;
+    let focused = false;
+    try {
+      focused = core.focusWindow(windowId);
+    } catch (error) {
+      if (error.code === "screen_space") showToast("Screen space insufficient", "alert");
+      focused = false;
+    }
+    if (!focused) return;
     if (!options || options.renderNow !== false) render();
   }
 
-  function firstWindowId(root) {
-    const first = Tree.collectWindows(root)[0];
-    return first ? first.id : null;
-  }
-
-  function killWindow(windowId) {
-    const root = getCurrentRoot();
-    const target = Tree.findWindow(root, windowId);
-    if (!target) return;
-
-    const nextRoot = Tree.removeWindow(root, windowId);
-    setCurrentRoot(nextRoot);
-    const nextFocus = firstWindowId(nextRoot);
-    state.activeWindowId = nextFocus;
-    state.workspaceFocus[state.currentWorkspace] = nextFocus;
+  function focusWorkspaceWindow(workspace, windowId) {
+    try {
+      core.focusWorkspaceWindow(workspace, windowId);
+    } catch (error) {
+      if (error.code === "screen_space") showToast("Screen space insufficient", "alert");
+      return;
+    }
     render();
-  }
-
-  function closeTerminalWindow(windowId) {
-    const root = getCurrentRoot();
-    const target = Tree.findWindow(root, windowId);
-    if (!target) return;
-    const nextRoot = Tree.removeWindow(root, windowId);
-    setCurrentRoot(nextRoot);
-    const nextFocus = firstWindowId(nextRoot);
-    state.activeWindowId = nextFocus;
-    state.workspaceFocus[state.currentWorkspace] = nextFocus;
-    render();
+    activateShield();
   }
 
   function switchWorkspace(workspace) {
-    if (workspace < 1 || workspace > WORKSPACE_COUNT || workspace === state.currentWorkspace) return;
-    state.currentWorkspace = workspace;
-    const storedFocus = state.workspaceFocus[workspace];
-    const root = getCurrentRoot();
-    const focus = Tree.findWindow(root, storedFocus) ? storedFocus : firstWindowId(root);
-    state.activeWindowId = focus;
-    state.workspaceFocus[workspace] = focus;
+    if (!Number.isInteger(workspace) || workspace < 1 || workspace > WORKSPACE_COUNT) return;
+    if (view && view.current_workspace === workspace) return;
+    try {
+      core.switchWorkspace(workspace);
+    } catch (error) {
+      return;
+    }
     render();
     activateShield();
   }
 
   function moveActiveWindowToWorkspace(targetWorkspace) {
-    if (targetWorkspace === state.currentWorkspace || !state.activeWindowId) return;
-    const sourceRoot = getCurrentRoot();
-    const detached = Tree.detachWindow(sourceRoot, state.activeWindowId);
-    if (!detached.windowNode) return;
-
-    const targetRoot = state.workspaces[targetWorkspace];
-    const movedWindow = {
-      ...detached.windowNode,
-      parentId: null,
-      weight: 1
-    };
-    const nextTargetRoot = Tree.appendAsRoot(targetRoot, movedWindow, state.nextSplitDirection, () => generateId("split"));
-
-    if (!respectsMinimumSize(nextTargetRoot)) {
-      showToast("Screen space insufficient");
+    if (!view || !view.active_window) return;
+    if (!Number.isInteger(targetWorkspace) || targetWorkspace < 1 || targetWorkspace > WORKSPACE_COUNT) return;
+    if (targetWorkspace === view.current_workspace) return;
+    try {
+      core.moveActiveWindowToWorkspace(targetWorkspace);
+    } catch (error) {
+      if (error.code === "screen_space") showToast("Screen space insufficient", "alert");
       return;
     }
-
-    setCurrentRoot(detached.root);
-    state.workspaces[targetWorkspace] = nextTargetRoot;
-    state.workspaceFocus[targetWorkspace] = movedWindow.id;
-    const nextFocus = firstWindowId(detached.root);
-    state.activeWindowId = nextFocus;
-    state.workspaceFocus[state.currentWorkspace] = nextFocus;
     render();
   }
 
   function setSplitDirection(direction) {
-    state.nextSplitDirection = direction;
-    renderSplitMode();
+    const axis = core.setSplitAxis(direction);
+    elements.splitMode.textContent = axis;
     showToast(direction === "horizontal" ? "Horizontal split" : "Vertical split");
   }
 
   function focusByDirection(direction) {
-    const root = getCurrentRoot();
-    const neighbor = Tree.findNeighbor(getLayouts(root), state.activeWindowId, direction);
+    let neighbor = null;
+    try {
+      neighbor = core.focusByDirection(direction);
+    } catch (error) {
+      neighbor = null;
+    }
     if (!neighbor) return;
-    focusWindow(neighbor.id);
+    render();
+  }
+
+  function cycleActiveTab(delta) {
+    const active = activeWindowId();
+    if (!active) return;
+    let list = null;
+    try {
+      list = core.tabList(active);
+    } catch (error) {
+      list = null;
+    }
+    if (!list || !Array.isArray(list.entries) || list.entries.length < 2) return;
+    let windowId = null;
+    try {
+      windowId = core.cycleTab(delta);
+    } catch (error) {
+      windowId = null;
+    }
+    if (!windowId) {
+      showToast("Screen space insufficient", "alert");
+      return;
+    }
+    render();
+    activateShield();
+  }
+
+  function handleStripWheel(event) {
+    if (!event.shiftKey || !core) return;
+    const frame = event.target.closest ? event.target.closest(".window-frame") : null;
+    if (!frame || !frame.dataset.stripIds) return;
+    const stripIds = frame.dataset.stripIds.split(",").filter(Boolean);
+    if (!stripIds.length) return;
+    event.preventDefault();
+    const rawDelta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+    const delta = event.deltaMode === 1 ? rawDelta * 16 : rawDelta;
+    try {
+      core.scrollStrip(stripIds[stripIds.length - 1], delta);
+    } catch (error) {
+      return;
+    }
+    render();
   }
 
   function navigateWindow(windowId, rawUrl) {
-    const found = findWindowEverywhere(windowId);
-    if (!found || !found.windowNode.iframeUrl) return false;
+    const node = windows.get(windowId);
+    if (!node || !node.iframeUrl) return false;
 
     let targetUrl;
     try {
-      targetUrl = normalizeNestedTargetUrl(new URL(normalizeUserUrl(rawUrl), found.windowNode.iframeUrl), found.windowNode.iframeUrl);
+      targetUrl = normalizeNestedTargetUrl(new URL(normalizeUserUrl(rawUrl), node.iframeUrl), node.iframeUrl);
     } catch (error) {
-      showToast("Invalid URL");
+      showToast("Invalid URL", "alert");
       return false;
     }
 
-    const currentUrl = new URL(found.windowNode.iframeUrl, window.location.href);
+    const currentUrl = new URL(node.iframeUrl, window.location.href);
     if (!isSameDomain(currentUrl, targetUrl)) {
-      showToast("Cross-origin nesting is not allowed");
+      showToast("Cross-origin nesting is not allowed", "alert");
       return false;
     }
 
-    updateWindowEverywhere(windowId, (node) => ({
-      ...node,
-      iframeUrl: targetUrl.href
-    }));
+    windows.set(windowId, { ...node, iframeUrl: targetUrl.href });
     render();
     return true;
   }
 
-  function updateWindowEverywhere(windowId, updater) {
-    for (let workspace = 1; workspace <= WORKSPACE_COUNT; workspace += 1) {
-      state.workspaces[workspace] = Tree.updateWindow(state.workspaces[workspace], windowId, updater);
-    }
+  function updateWindowPayload(windowId, updater) {
+    const current = windows.get(windowId);
+    if (!current) return null;
+    const next = typeof updater === "function" ? updater(current) : { ...current, ...updater };
+    windows.set(windowId, next);
+    return next;
+  }
+
+  function setTerminalLines(windowId, lines, options) {
+    const node = windows.get(windowId);
+    if (!node) return;
+    windows.set(windowId, {
+      ...node,
+      terminalLines: lines,
+      terminalRevision: (node.terminalRevision || 0) + 1,
+    });
+    if (!options || options.renderNow !== false) render();
+  }
+
+  function appendTerminalLines(windowId, lines) {
+    const node = windows.get(windowId);
+    if (!node) return;
+    setTerminalLines(windowId, [...(node.terminalLines || []), ...lines]);
   }
 
   function normalizeUserUrl(rawUrl) {
@@ -581,63 +867,104 @@
     return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "";
   }
 
+  // ---- Rofi 启动器（匹配/选择/关闭由 tozz-wm 维护，宿主提供应用目录与 URL 规则） ----
+
   function openHelpTerminal() {
     const terminalId = launchApp(Apps.getApp("terminal"));
-    if (terminalId) executeTerminalCommand(terminalId, "help", { synthetic: true });
+    if (terminalId) Terminal.execute(terminalContext, terminalId, "help", { synthetic: true });
   }
 
-  function openRofi() {
-    state.rofiOpen = true;
-    state.rofiQuery = "";
-    state.rofiSelectedIndex = 0;
+  function openRofi(mode, targetWindowId) {
+    const nextMode = mode === "tab" || mode === "strip" ? mode : "launch";
+    if (nextMode !== "launch") {
+      if (isMobileLayout()) {
+        showToast("Available on desktop layout", "alert");
+        return;
+      }
+      if (!targetWindowId && !activeWindowId()) {
+        showToast("No active window", "alert");
+        return;
+      }
+    }
+    let snapshot;
+    try {
+      snapshot = core.rofiOpen();
+    } catch (error) {
+      console.error("tozz-wm rofiOpen failed", error);
+      return;
+    }
+    rofiOpen = true;
+    rofiMode = nextMode;
+    rofiTargetWindowId = targetWindowId || activeWindowId();
     elements.rofiOverlay.hidden = false;
     elements.rofiInput.value = "";
-    renderRofiList();
+    elements.rofiInput.placeholder = nextMode === "tab"
+      ? "open app / url as tab"
+      : nextMode === "strip"
+        ? "open app / url in strip column"
+        : "app / alias / url";
+    if (elements.rofiHint) {
+      elements.rofiHint.textContent = nextMode === "tab"
+        ? "Enter: open in new tab · Esc: cancel"
+        : nextMode === "strip"
+          ? "Enter: open in new strip column · Esc: cancel"
+          : "Enter: activate / focus · Ctrl+Enter: new window · Shift+Click: new window";
+    }
+    renderRofiList(snapshot);
     requestAnimationFrame(() => elements.rofiInput.focus());
     activateShield(500);
   }
 
   function closeRofi() {
-    state.rofiOpen = false;
+    try {
+      core.rofiClose();
+    } catch (error) {
+      // Rofi state is advisory once the overlay is hidden.
+    }
+    hideRofiOverlay();
+  }
+
+  function hideRofiOverlay() {
+    rofiOpen = false;
+    rofiMode = "launch";
+    rofiTargetWindowId = null;
     elements.rofiOverlay.hidden = true;
     elements.rofiInput.value = "";
+    elements.rofiInput.placeholder = "app / alias / url";
+    if (elements.rofiHint) elements.rofiHint.textContent = "";
   }
 
-  function getRofiEntries() {
-    const query = state.rofiQuery.trim().toLowerCase();
-    const tokens = query.split(/\s+/).filter(Boolean);
-    const apps = Apps.APP_REGISTRY.filter((app) => {
-      if (!tokens.length) return true;
-      const haystack = `${app.id} ${app.title} ${(app.aliases || []).join(" ")}`.toLowerCase();
-      return tokens.every((token) => haystack.includes(token));
-    });
-
-    if (query && looksLikeUrl(query)) {
-      return [{
-        id: "__url__",
-        title: state.rofiQuery.trim(),
-        appType: "browser",
-        aliases: ["url"],
-        icon: "URL",
-        kind: "url-action",
-        iframeUrl: state.rofiQuery.trim()
-      }, ...apps];
+  function rofiQueryChanged() {
+    const rawQuery = elements.rofiInput.value;
+    const trimmed = rawQuery.trim();
+    const lowered = trimmed.toLowerCase();
+    const urlItem = trimmed && looksLikeUrl(lowered)
+      ? { id: "__url__", label: trimmed, keywords: ["url"], payload: trimmed }
+      : null;
+    let snapshot;
+    try {
+      snapshot = core.rofiSetQuery(rawQuery, urlItem);
+    } catch (error) {
+      console.error("tozz-wm rofiSetQuery failed", error);
+      return;
     }
-
-    return apps;
+    renderRofiList(snapshot);
   }
 
-  function renderRofiList() {
-    const entries = getRofiEntries();
-    if (state.rofiSelectedIndex >= entries.length) state.rofiSelectedIndex = Math.max(0, entries.length - 1);
-    elements.rofiList.replaceChildren(...entries.map((entry, index) => {
-      const row = document.createElement("button");
-      row.type = "button";
-      row.className = `rofi-row${index === state.rofiSelectedIndex ? " is-selected" : ""}`;
-      row.dataset.rofiIndex = String(index);
-      row.setAttribute("role", "option");
-      row.setAttribute("aria-selected", index === state.rofiSelectedIndex ? "true" : "false");
-      row.innerHTML = `
+  function renderRofiList(snapshot) {
+    const rows = (snapshot.rows || []).map((row, index) => {
+      const isUrl = row.source === "query_action";
+      const app = isUrl ? null : Apps.getApp(row.item.payload);
+      const icon = isUrl ? "URL" : ((app && app.icon) || "AP");
+      const aliases = isUrl ? ["url"] : (row.item.keywords || []);
+      const kind = isUrl ? "url" : ((app && app.appType) || "app");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = `rofi-row${index === snapshot.selected ? " is-selected" : ""}`;
+      button.dataset.rofiIndex = String(index);
+      button.setAttribute("role", "option");
+      button.setAttribute("aria-selected", index === snapshot.selected ? "true" : "false");
+      button.innerHTML = `
         <span class="rofi-icon"></span>
         <span class="rofi-text">
           <span class="rofi-title"></span>
@@ -645,107 +972,153 @@
         </span>
         <span class="rofi-kind"></span>
       `;
-      renderIcon(row.querySelector(".rofi-icon"), entry.icon, "AP");
-      row.querySelector(".rofi-title").textContent = entry.title;
-      row.querySelector(".rofi-alias").textContent = (entry.aliases || []).slice(0, 4).join(" · ");
-      row.querySelector(".rofi-kind").textContent = entry.kind === "url-action" ? "url" : entry.appType;
-      return row;
-    }));
+      renderIcon(button.querySelector(".rofi-icon"), icon, "AP");
+      button.querySelector(".rofi-title").textContent = row.item.label;
+      button.querySelector(".rofi-alias").textContent = aliases.slice(0, 4).join(" · ");
+      button.querySelector(".rofi-kind").textContent = kind;
+      return button;
+    });
+    elements.rofiList.replaceChildren(...rows);
   }
 
   function moveRofiCursor(delta) {
-    const entries = getRofiEntries();
-    if (!entries.length) return;
-    state.rofiSelectedIndex = (state.rofiSelectedIndex + delta + entries.length) % entries.length;
-    renderRofiList();
+    let snapshot;
+    try {
+      snapshot = core.rofiMoveSelection(delta);
+    } catch (error) {
+      return;
+    }
+    renderRofiList(snapshot);
   }
 
-  function chooseRofiSelection() {
-    const entry = getRofiEntries()[state.rofiSelectedIndex];
-    if (!entry) return;
-    closeRofi();
-    if (entry.kind === "url-action") {
-      openUrlFromRofi(entry.iframeUrl);
+  function chooseRofiSelection(options) {
+    const settings = options || {};
+    let result;
+    try {
+      result = core.rofiChoose();
+    } catch (error) {
+      return;
+    }
+    if (!result.choice) return;
+    const mode = rofiMode;
+    const target = rofiTargetWindowId;
+    const placement = mode === "tab" ? "tab" : mode === "strip" ? "strip" : "split";
+    const intent = placement === "split" && !settings.newInstance ? "activate" : "open";
+    hideRofiOverlay();
+    if (result.choice.source === "query_action") {
+      openUrlFromRofi(result.choice.item.payload, placement, target);
     } else {
-      launchApp(entry);
+      launchApp(Apps.getApp(result.choice.item.payload), { intent, placement, target });
     }
   }
 
-  function openUrlFromRofi(rawUrl) {
-    spawnCustomUrl(rawUrl);
+  function openUrlFromRofi(rawUrl, placement, target) {
+    spawnCustomUrl(rawUrl, placement, target);
   }
+
+  // ---- 渲染（只读 tozz-wm 快照 + 宿主载荷） ----
 
   function render() {
-    renderWorkspaces();
-    renderStatus();
-    renderWindows();
+    if (!core) return;
+    let snapshot;
+    try {
+      snapshot = core.state();
+    } catch (error) {
+      console.error("tozz-wm state failed", error);
+      return;
+    }
+    view = snapshot;
+    const activeWindow = snapshot.active_window || null;
+    if (activeWindow && activeWindow !== lastActiveWindowId) {
+      focusClock += 1;
+      lastFocusedOrder.set(activeWindow, focusClock);
+    }
+    lastActiveWindowId = activeWindow;
+    renderWorkspaces(snapshot.polybar);
+    renderStatus(snapshot);
+    renderWindows(snapshot);
+    renderSplitHandles(snapshot.split_handles || []);
+    renderStripScrollbars(snapshot.strips || []);
+    scheduleSaveDesktop();
   }
 
-  function renderWorkspaces() {
-    const buttons = [];
-    for (let workspace = 1; workspace <= WORKSPACE_COUNT; workspace += 1) {
+  function renderWorkspaces(polybar) {
+    const buttons = (polybar.tabs || []).map((tab) => {
       const button = document.createElement("button");
-      const occupied = Tree.collectWindows(state.workspaces[workspace]).length > 0;
       button.type = "button";
       button.className = [
         "workspace-button",
-        workspace === state.currentWorkspace ? "is-active" : "",
-        occupied ? "is-occupied" : ""
+        tab.active ? "is-active" : "",
+        tab.occupied ? "is-occupied" : "",
       ].filter(Boolean).join(" ");
-      button.dataset.workspace = String(workspace);
-      button.textContent = String(workspace);
-      button.setAttribute("aria-label", `Workspace ${workspace}`);
-      buttons.push(button);
-    }
+      button.dataset.workspace = String(tab.workspace);
+      button.textContent = tab.label;
+      button.setAttribute("aria-label", `Workspace ${tab.workspace}`);
+      return button;
+    });
     elements.workspaceBar.replaceChildren(...buttons);
   }
 
-  function renderStatus() {
-    const activeWindow = Tree.findWindow(getCurrentRoot(), state.activeWindowId);
-    const title = activeWindow ? formatWindowTitle(activeWindow) : `Workspace ${state.currentWorkspace} - Empty`;
+  function renderStatus(snapshot) {
+    const current = snapshot.current_workspace;
+    const title = snapshot.polybar.focused_title || `Workspace ${current} - Empty`;
     elements.windowTitle.textContent = title;
-    elements.emptyState.querySelector(".empty-title").textContent = `Workspace ${state.currentWorkspace} - Empty`;
-    renderSplitMode();
+    elements.emptyState.querySelector(".empty-title").textContent = `Workspace ${current} - Empty`;
+    renderSplitMode(snapshot);
   }
 
-  function renderSplitMode() {
-    elements.splitMode.textContent = state.nextSplitDirection;
+  function renderSplitMode(snapshot) {
+    const capsule = (snapshot.polybar.capsules || []).find((item) => item.id === "split");
+    elements.splitMode.textContent = capsule ? capsule.label : snapshot.split_axis;
+    elements.splitMode.classList.toggle("is-warn", Boolean(capsule && capsule.tone === "alert"));
   }
 
-  function renderWindows() {
-    const root = getCurrentRoot();
-    const layouts = getLayouts(root);
-    const visibleIds = new Set(layouts.map((item) => item.node.id));
+  function renderWindows(snapshot) {
+    const layouts = snapshot.layouts || [];
+    const logicalMap = new Map((snapshot.logical_layouts || []).map((item) => [item.window_id, item]));
+    const tabGroups = snapshot.tab_groups || [];
+    const visibleIds = new Set(layouts.map((item) => item.window_id));
 
-    elements.emptyState.hidden = layouts.length !== 0;
+    elements.emptyState.hidden = visibleIds.size !== 0;
 
     for (const [windowId, frame] of windowElements.entries()) {
-      if (!visibleIds.has(windowId)) {
+      if (!windows.has(windowId)) {
         frame.remove();
         windowElements.delete(windowId);
       }
     }
-
-    for (const item of layouts) {
-      let frame = windowElements.get(item.node.id);
+    for (const [windowId, frame] of windowElements.entries()) {
+      if (!visibleIds.has(windowId)) {
+        frame.hidden = true;
+        frame.style.clipPath = "";
+      }
+    }
+    for (const placement of layouts) {
+      const payload = windows.get(placement.window_id);
+      if (!payload) continue;
+      let frame = windowElements.get(placement.window_id);
       if (!frame) {
-        frame = createWindowFrame(item.node);
-        windowElements.set(item.node.id, frame);
+        frame = createWindowFrame();
+        windowElements.set(placement.window_id, frame);
         elements.windowsLayer.appendChild(frame);
       }
-      updateWindowFrame(frame, item);
+      frame.hidden = false;
+      updateWindowFrame(frame, placement, payload, snapshot, logicalMap.get(placement.window_id), tabGroups);
     }
   }
 
-  function createWindowFrame(node) {
+  function createWindowFrame() {
     const frame = document.createElement("article");
     frame.className = "window-frame";
-    frame.dataset.windowId = node.id;
     frame.innerHTML = `
+      <div class="window-tabs" role="tablist" hidden></div>
       <header class="window-header">
         <span class="window-icon"></span>
         <div class="window-caption"></div>
-        <div class="window-tools"></div>
+        <div class="window-tools">
+          <button class="window-button is-tool" type="button" data-action="open-tab" title="Open app in tab">+T</button>
+          <button class="window-button is-tool" type="button" data-action="open-strip" title="Open app in strip column">+C</button>
+        </div>
         <button class="window-button is-danger" type="button" data-action="close-window" title="Close">×</button>
       </header>
       <div class="window-content"></div>
@@ -753,32 +1126,262 @@
     return frame;
   }
 
-  function updateWindowFrame(frame, item) {
-    const node = item.node;
-    const app = Apps.getApp(node.appId);
-    frame.dataset.windowId = node.id;
-    frame.style.left = `${item.rect.x}px`;
-    frame.style.top = `${item.rect.y}px`;
-    frame.style.width = `${item.rect.width}px`;
-    frame.style.height = `${item.rect.height}px`;
-    frame.classList.toggle("is-active", node.id === state.activeWindowId);
+  function updateWindowFrame(frame, placement, payload, snapshot, logical, tabGroups) {
+    const activeWindow = snapshot.active_window;
+    const fullscreen = snapshot.fullscreen_window === placement.window_id;
+    const useLogical = snapshot.layout_mode !== "single" && !fullscreen && Boolean(logical);
+    const targetRect = useLogical ? logical : placement;
+    const stripIds = Array.isArray(placement.strip_ids) ? placement.strip_ids : [];
 
-    renderIcon(frame.querySelector(".window-icon"), node.icon || app.icon, "AP");
-    frame.querySelector(".window-caption").textContent = formatWindowTitle(node);
-
-    const tools = frame.querySelector(".window-tools");
-    const content = frame.querySelector(".window-content");
-
-    if (node.iframeUrl) {
-      tools.replaceChildren();
-      renderIframeContent(content, node);
+    frame.dataset.windowId = placement.window_id;
+    frame.style.left = `${targetRect.x}px`;
+    frame.style.top = `${targetRect.y}px`;
+    frame.style.width = `${targetRect.width}px`;
+    frame.style.height = `${targetRect.height}px`;
+    frame.classList.toggle("is-active", placement.window_id === activeWindow);
+    frame.classList.toggle("is-stripped", stripIds.length > 0);
+    if (stripIds.length) {
+      frame.dataset.stripIds = stripIds.join(",");
     } else {
-      tools.replaceChildren();
-      renderTerminalContent(content, node);
+      delete frame.dataset.stripIds;
+    }
+    if (useLogical) {
+      const top = Math.max(0, placement.y - logical.y);
+      const left = Math.max(0, placement.x - logical.x);
+      const right = Math.max(0, logical.x + logical.width - (placement.x + placement.width));
+      const bottom = Math.max(0, logical.y + logical.height - (placement.y + placement.height));
+      frame.style.clipPath = top > 0.01 || left > 0.01 || right > 0.01 || bottom > 0.01
+        ? `inset(${top}px ${right}px ${bottom}px ${left}px)`
+        : "";
+    } else {
+      frame.style.clipPath = "";
+    }
+
+    renderIcon(frame.querySelector(".window-icon"), payload.icon || "AP", "AP");
+    frame.querySelector(".window-caption").textContent = payload.title;
+    renderWindowTabs(frame, placement.window_id, tabGroups);
+
+    const content = frame.querySelector(".window-content");
+    if (payload.iframeUrl) {
+      renderIframeContent(content, payload, placement.window_id);
+    } else {
+      renderTerminalContent(content, payload, placement.window_id);
     }
   }
 
-  function renderIframeContent(content, node) {
+  function renderWindowTabs(frame, windowId, tabGroups) {
+    const bar = frame.querySelector(".window-tabs");
+    const group = (tabGroups || []).find((item) =>
+      Array.isArray(item.entries) && item.entries.includes(windowId)
+    );
+    if (!group || group.entries.length < 2) {
+      if (!bar.hidden) bar.hidden = true;
+      if (bar.childElementCount) bar.replaceChildren();
+      delete bar.dataset.signature;
+      return;
+    }
+    bar.hidden = false;
+    const signature = [
+      group.tabs_node_id,
+      group.active,
+      group.entries.join("|"),
+      group.entries.map((entryId) => (windows.get(entryId) || {}).title || "").join("|"),
+    ].join(":");
+    if (bar.dataset.signature === signature) return;
+    bar.dataset.signature = signature;
+    const nodes = group.entries.map((entryId, index) => {
+      const entryPayload = windows.get(entryId);
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = `window-tab${index === group.active ? " is-active" : ""}`;
+      button.dataset.action = "focus-tab";
+      button.dataset.windowId = entryId;
+      button.title = entryPayload ? entryPayload.title : entryId;
+      button.setAttribute("role", "tab");
+      button.setAttribute("aria-selected", index === group.active ? "true" : "false");
+      button.textContent = entryPayload ? entryPayload.title : entryId;
+      return button;
+    });
+    const addButton = document.createElement("button");
+    addButton.type = "button";
+    addButton.className = "window-tab-add";
+    addButton.dataset.action = "open-tab";
+    addButton.dataset.windowId = windowId;
+    addButton.title = "Open app in tab";
+    addButton.textContent = "+";
+    bar.replaceChildren(...nodes, addButton);
+  }
+
+  function renderSplitHandles(handles) {
+    if (!elements.splitHandles) return;
+    const activeKeys = new Set();
+    for (const handle of handles || []) {
+      const key = `${handle.split_id}:${handle.index}`;
+      activeKeys.add(key);
+      splitHandleStates.set(key, handle);
+      let button = splitHandleElements.get(key);
+      if (!button) {
+        button = document.createElement("button");
+        button.type = "button";
+        button.className = "split-handle";
+        button.dataset.key = key;
+        button.setAttribute("role", "separator");
+        button.title = "Drag to resize";
+        button.addEventListener("pointerdown", handleSplitPointerDown);
+        button.addEventListener("keydown", handleSplitKeydown);
+        elements.splitHandles.appendChild(button);
+        splitHandleElements.set(key, button);
+      }
+      const horizontal = handle.axis === "horizontal";
+      button.className = `split-handle ${horizontal ? "is-horizontal" : "is-vertical"}`;
+      button.setAttribute("aria-orientation", horizontal ? "vertical" : "horizontal");
+      button.setAttribute("aria-label", horizontal ? "Resize horizontal split" : "Resize vertical split");
+      button.setAttribute("aria-valuenow", String(Math.round(handle.ratio * 100)));
+      button.setAttribute("aria-valuemin", String(Math.round(handle.min_ratio * 100)));
+      button.setAttribute("aria-valuemax", String(Math.round(handle.max_ratio * 100)));
+      button.style.left = `${handle.x}px`;
+      button.style.top = `${handle.y}px`;
+      button.style.width = `${handle.width}px`;
+      button.style.height = `${handle.height}px`;
+    }
+    for (const [key, button] of splitHandleElements.entries()) {
+      if (!activeKeys.has(key)) {
+        button.remove();
+        splitHandleElements.delete(key);
+        splitHandleStates.delete(key);
+      }
+    }
+  }
+
+  function handleSplitPointerDown(event) {
+    if (event.button !== 0 || !core) return;
+    const button = event.currentTarget;
+    const handle = splitHandleStates.get(button.dataset.key);
+    if (!handle) return;
+    event.preventDefault();
+    const desktopRect = elements.desktop.getBoundingClientRect();
+    splitDrag = {
+      splitId: handle.split_id,
+      index: handle.index,
+      axis: handle.axis,
+      startPointer: handle.axis === "horizontal"
+        ? event.clientX - desktopRect.left
+        : event.clientY - desktopRect.top,
+      startDivider: handle.divider,
+      rect: {
+        x: handle.split_x,
+        y: handle.split_y,
+        width: handle.split_width,
+        height: handle.split_height,
+      },
+      minRatio: handle.min_ratio,
+      maxRatio: handle.max_ratio,
+      lastRatio: handle.ratio,
+    };
+    clearTimeout(shieldTimer);
+    elements.interactionShield.classList.add("is-active");
+    document.body.classList.add("is-resizing", handle.axis === "horizontal" ? "is-resizing-col" : "is-resizing-row");
+  }
+
+  function handleSplitPointerMove(event) {
+    if (!splitDrag || !core) return;
+    event.preventDefault();
+    const desktopRect = elements.desktop.getBoundingClientRect();
+    const pointer = splitDrag.axis === "horizontal"
+      ? event.clientX - desktopRect.left
+      : event.clientY - desktopRect.top;
+    const divider = splitDrag.startDivider + (pointer - splitDrag.startPointer);
+    const origin = splitDrag.axis === "horizontal" ? splitDrag.rect.x : splitDrag.rect.y;
+    const extent = splitDrag.axis === "horizontal" ? splitDrag.rect.width : splitDrag.rect.height;
+    if (!(extent > 0)) return;
+    const ratio = Math.min(splitDrag.maxRatio, Math.max(splitDrag.minRatio, (divider - origin) / extent));
+    if (Math.abs(ratio - splitDrag.lastRatio) < 1e-6) return;
+    let changed = false;
+    try {
+      changed = core.setSplitRatio(splitDrag.splitId, splitDrag.index, ratio);
+    } catch (error) {
+      changed = false;
+    }
+    if (!changed) return;
+    splitDrag.lastRatio = ratio;
+    render();
+  }
+
+  function handleSplitPointerUp() {
+    if (splitDrag) finishSplitDrag();
+  }
+
+  function finishSplitDrag() {
+    splitDrag = null;
+    deactivateShield();
+    document.body.classList.remove("is-resizing", "is-resizing-col", "is-resizing-row");
+  }
+
+  function handleSplitKeydown(event) {
+    const button = event.currentTarget;
+    const handle = splitHandleStates.get(button.dataset.key);
+    if (!handle || !core) return;
+    let delta = 0;
+    if (handle.axis === "horizontal") {
+      if (event.key === "ArrowLeft") delta = -0.04;
+      else if (event.key === "ArrowRight") delta = 0.04;
+    } else if (event.key === "ArrowUp") delta = -0.04;
+    else if (event.key === "ArrowDown") delta = 0.04;
+    if (!delta) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const ratio = Math.min(handle.max_ratio, Math.max(handle.min_ratio, handle.ratio + delta));
+    if (Math.abs(ratio - handle.ratio) < 1e-6) return;
+    let changed = false;
+    try {
+      changed = core.setSplitRatio(handle.split_id, handle.index, ratio);
+    } catch (error) {
+      changed = false;
+    }
+    if (changed) render();
+  }
+
+  function renderStripScrollbars(strips) {
+    if (!elements.stripScrollbars) return;
+    const activeIds = new Set();
+    for (const strip of strips || []) {
+      if (!(Number(strip.max_scroll) > 0.5)) continue;
+      const stripId = strip.strip_id;
+      activeIds.add(stripId);
+      let wrapper = stripScrollbarElements.get(stripId);
+      if (!wrapper) {
+        wrapper = document.createElement("div");
+        wrapper.className = "strip-scrollbar";
+        wrapper.dataset.stripId = stripId;
+        const input = document.createElement("input");
+        input.type = "range";
+        input.min = "0";
+        input.step = "1";
+        input.dataset.stripId = stripId;
+        input.setAttribute("aria-label", "Scroll strip");
+        wrapper.appendChild(input);
+        elements.stripScrollbars.appendChild(wrapper);
+        stripScrollbarElements.set(stripId, wrapper);
+      }
+      wrapper.style.left = `${strip.x}px`;
+      wrapper.style.top = `${Math.max(0, strip.y + strip.height - 18)}px`;
+      wrapper.style.width = `${Math.max(48, strip.width)}px`;
+      const input = wrapper.querySelector("input");
+      const max = Math.max(0, Math.round(strip.max_scroll));
+      input.max = String(max);
+      if (document.activeElement !== input) {
+        input.value = String(Math.min(max, Math.max(0, Math.round(strip.offset))));
+      }
+    }
+    for (const [stripId, wrapper] of stripScrollbarElements.entries()) {
+      if (!activeIds.has(stripId)) {
+        wrapper.remove();
+        stripScrollbarElements.delete(stripId);
+      }
+    }
+  }
+
+  function renderIframeContent(content, payload, windowId) {
     let iframe = content.querySelector("iframe");
     if (!iframe) {
       content.replaceChildren();
@@ -786,17 +1389,17 @@
       iframe.loading = "eager";
       iframe.referrerPolicy = "no-referrer-when-downgrade";
       iframe.setAttribute("allow", "fullscreen; clipboard-read; clipboard-write");
-      iframe.addEventListener("load", () => trapSameOriginLinks(iframe, node.id));
+      iframe.addEventListener("load", () => trapSameOriginLinks(iframe, windowId));
       content.appendChild(iframe);
     }
-    if (iframe.dataset.src !== node.iframeUrl) {
-      iframe.dataset.src = node.iframeUrl;
-      iframe.src = node.iframeUrl;
+    if (iframe.dataset.src !== payload.iframeUrl) {
+      iframe.dataset.src = payload.iframeUrl;
+      iframe.src = payload.iframeUrl;
     }
   }
 
-  function renderTerminalContent(content, node) {
-    const revision = String(node.terminalRevision || 0);
+  function renderTerminalContent(content, payload, windowId) {
+    const revision = String(payload.terminalRevision || 0);
     if (content.dataset.terminalRevision === revision) return;
     content.dataset.terminalRevision = revision;
     const terminal = document.createElement("div");
@@ -816,10 +1419,10 @@
     `;
     const scroll = terminal.querySelector(".terminal-scroll");
     const output = terminal.querySelector(".terminal-output");
-    terminal.querySelector(".terminal-prompt").textContent = `${node.terminalCwd || "/"} $`;
+    terminal.querySelector(".terminal-prompt").textContent = `${payload.terminalCwd || "/"} $`;
     const previousInput = content.querySelector(".terminal-input");
     if (previousInput) terminal.querySelector(".terminal-input").value = previousInput.value;
-    for (const line of node.terminalLines || []) {
+    for (const line of payload.terminalLines || []) {
       const row = document.createElement("p");
       row.className = `terminal-line terminal-${line.kind || "output"}`;
       if (line.parts) {
@@ -850,7 +1453,7 @@
     content.replaceChildren(terminal);
     requestAnimationFrame(() => {
       scroll.scrollTop = Math.max(0, output.offsetTop + output.scrollHeight - scroll.clientHeight);
-      if (node.id === state.activeWindowId) terminal.querySelector(".terminal-input").focus();
+      if (windowId === activeWindowId()) terminal.querySelector(".terminal-input").focus();
     });
   }
 
@@ -878,10 +1481,22 @@
     }
   }
 
-  function formatWindowTitle(node) {
-    if (!node) return `Workspace ${state.currentWorkspace} - Empty`;
-    return node.title;
+  function renderIcon(container, iconValue, fallback) {
+    const value = iconValue || fallback || "AP";
+    container.replaceChildren();
+    if (/^(https?:)?\/\//i.test(value) || value.startsWith("./") || value.startsWith("/")) {
+      const image = document.createElement("img");
+      image.src = value;
+      image.alt = "";
+      image.loading = "lazy";
+      image.decoding = "async";
+      container.appendChild(image);
+      return;
+    }
+    container.textContent = value;
   }
+
+  // ---- 交互遮罩与通知（通知寿命由 tozz-wm Toaster 根据宿主单调时间裁决） ----
 
   function activateShield(duration) {
     elements.interactionShield.classList.add("is-active");
@@ -893,427 +1508,58 @@
     elements.interactionShield.classList.remove("is-active");
   }
 
-  function showToast(message) {
+  function hostNowMs() {
+    return Math.round(performance.now());
+  }
+
+  function showToast(message, tone) {
+    if (!core) return;
+    const toastTone = tone === "alert" ? "alert" : "normal";
+    let id;
+    try {
+      id = core.toastPush(String(message), toastTone, hostNowMs());
+    } catch (error) {
+      console.error("tozz-wm toastPush failed", error);
+      return;
+    }
     const toast = document.createElement("div");
-    toast.className = "toast";
-    toast.textContent = message;
+    toast.className = `toast${toastTone === "alert" ? " is-alert" : ""}`;
+    toast.dataset.toastId = String(id);
+    toast.textContent = String(message);
     elements.toastRegion.appendChild(toast);
-    window.setTimeout(() => toast.remove(), 3200);
   }
 
-  function getInitialTerminalLines() {
-    return [
-      { kind: "banner", text: " ____  _       ____ _   _ __   __" },
-      { kind: "banner", text: "/ ___|| |     / ___| | | |\\ \\ / /" },
-      { kind: "banner", text: "\\___ \\| |    | |   | |_| | \\ V / " },
-      { kind: "banner", text: " ___) | |___ | |___|  _  |  | |  " },
-      { kind: "banner", text: "|____/|_____| \\____|_| |_|  |_|  " },
-      { kind: "muted", text: "slchy_routingspace / " },
-      { kind: "output", text: "type `help` for commands and keybindings" }
-    ];
-  }
-
-  function executeTerminalCommand(windowId, rawCommand, options) {
-    const command = String(rawCommand || "").trim();
-    const found = findWindowEverywhere(windowId);
-    if (!found || !found.windowNode || found.windowNode.appId !== "terminal" || !command) return;
-
-    if (command === "clear") {
-      setTerminalLines(windowId, []);
+  function expireToasts() {
+    if (!core) return;
+    let expired;
+    try {
+      expired = core.toastExpire(hostNowMs());
+    } catch (error) {
       return;
     }
-
-    if (command === "exit") {
-      closeTerminalWindow(windowId);
-      return;
+    for (const toast of expired) {
+      const element = elements.toastRegion.querySelector(`[data-toast-id="${toast.id}"]`);
+      if (element) element.remove();
     }
-
-    const existingLines = found.windowNode.terminalLines || [];
-    const cwd = found.windowNode.terminalCwd || "/";
-    const nextLines = options && options.synthetic ? [...existingLines] : [...existingLines, { kind: "prompt", text: `${cwd} $ ${command}` }];
-    const [name, ...args] = command.split(/\s+/);
-    const lowerName = name.toLowerCase();
-
-    const openQuery = args.join(" ");
-    const openPath = lowerName === "open" && openQuery && (looksLikeFsPath(openQuery) || !findTerminalOpenApp(openQuery));
-    if (FS_COMMANDS.has(lowerName) || openPath) {
-      setTerminalLines(windowId, nextLines);
-      runFsCommand(windowId, lowerName, args, cwd)
-        .catch((error) => [{ kind: "error", text: `${lowerName}: ${error.message}` }])
-        .then((lines) => appendTerminalLines(windowId, lines));
-      return;
-    }
-
-    if (lowerName === "help") {
-      nextLines.push(...getHelpLines());
-    } else if (lowerName === "about") {
-      nextLines.push(...getAboutLines());
-    } else if (lowerName === "open") {
-      const query = args.join(" ");
-      const app = findTerminalOpenApp(query);
-      if (!query) {
-        nextLines.push({ kind: "error", text: "Usage: open [app]" });
-      } else if (!app) {
-        nextLines.push({ kind: "error", text: `Open is limited to site apps: ${getTerminalOpenAppNames()}` });
-      } else {
-        nextLines.push({ kind: "output", text: `Opening ${app.title}` });
-        setTerminalLines(windowId, nextLines, { renderNow: false });
-        launchApp(app);
-        return;
-      }
-    } else {
-      nextLines.push({ kind: "error", text: `Command not found: ${command}` });
-    }
-
-    setTerminalLines(windowId, nextLines);
   }
 
-  function setTerminalLines(windowId, lines, options) {
-    updateWindowEverywhere(windowId, (node) => ({
-      ...node,
-      terminalLines: lines,
-      terminalRevision: (node.terminalRevision || 0) + 1
-    }));
-    if (!options || options.renderNow !== false) render();
-  }
-
-  function getHelpLines() {
-    return [
-      { kind: "output", text: "Commands:" },
-      { kind: "output", text: "  clear       clear terminal output" },
-      { kind: "output", text: "  exit        close this terminal" },
-      { kind: "output", text: "  help        show commands and keybindings" },
-      { kind: "output", text: "  open [app]  open a site app: " + getTerminalOpenAppNames() },
-      { kind: "output", text: "  open <path> open a site path (blog/bio/radio paths open in their window)" },
-      { kind: "output", text: "  about       print personal information" },
-      { kind: "output", text: "Files (read-only view of moe.st, ~ is /):" },
-      { kind: "output", text: "  ls [-l] [path]      list a directory" },
-      { kind: "output", text: "  cd [path] / pwd     change / print the working directory" },
-      { kind: "output", text: "  tree [path] [-L n]  show the tree, depth 2 by default (max 6)" },
-      { kind: "output", text: "  cat <file>          print a text file (md txt html xml css js json, max 64 KiB)" },
-      { kind: "output", text: "Keybindings:" },
-      { kind: "output", text: "  Alt+Shift+Enter  open terminal" },
-      { kind: "output", text: "  Alt+Shift+F      open Rofi launcher" },
-      { kind: "output", text: "  Alt+Shift+Q      close focused window" },
-      { kind: "output", text: "  Alt+Shift+G/V    set next split horizontal/vertical" },
-      { kind: "output", text: "  Alt+Shift+H/J/K/L move focus left/down/up/right" },
-      { kind: "output", text: "  Tab              complete a command or path" },
-      { kind: "output", text: "  Alt+1..9         switch workspace" },
-      { kind: "output", text: "  Alt+Shift+1..9   move focused window to workspace" }
-    ];
-  }
-
-  function getAboutLines() {
-    return [
-      { kind: "output", text: "Прекрасное Далеко! Не будь ко мне жестоко." },
-      { kind: "output", text: "since 2020 | SLCHY | moe.st" }
-    ];
-  }
-
-  function findTerminalOpenApp(query) {
-    const normalized = String(query || "").trim().toLowerCase();
-    if (!normalized) return null;
-    return Apps.APP_REGISTRY.find((app) => {
-      if (!TERMINAL_OPEN_APP_IDS.has(app.id)) return false;
-      const names = [app.id, app.title, ...(app.aliases || [])].map((value) => String(value).toLowerCase());
-      return names.some((value) => value === normalized || value.includes(normalized));
-    }) || null;
-  }
-
-  function getTerminalOpenAppNames() {
-    return Apps.APP_REGISTRY
-      .filter((app) => TERMINAL_OPEN_APP_IDS.has(app.id))
-      .map((app) => app.id)
-      .join(", ");
-  }
-
-
-  // ---- read-only site filesystem for the terminal (data: /fs.json from scripts/gen-fs.py) ----
-  const FS_COMMANDS = new Set(["ls", "cd", "pwd", "tree", "cat"]);
-  const TERMINAL_COMMANDS = ["about", "cat", "cd", "clear", "exit", "help", "ls", "open", "pwd", "tree"];
-  const FS_TEXT_EXTENSIONS = new Set(["md", "txt", "html", "xml", "css", "js", "json"]);
-  const FS_CAT_LIMIT = 64 * 1024;
-  const FS_TREE_DEPTH = 2;
-  const FS_TREE_MAX_DEPTH = 6;
-  const FS_APP_PREFIXES = [["/blog/", "blog"], ["/bio/", "bio"], ["/radio/", "radio"]];
-  const SITE_ROOT_URL = new URL("./", window.location.href);
-  let fsPromise = null;
-
-  function loadFs() {
-    if (!fsPromise) {
-      fsPromise = fetch(new URL("fs.json", SITE_ROOT_URL), { cache: "no-cache" })
-        .then((response) => {
-          if (!response.ok) throw new Error(`file list unavailable (HTTP ${response.status})`);
-          return response.json();
-        })
-        .then((data) => data.root)
-        .catch((error) => {
-          fsPromise = null;
-          throw error;
-        });
-    }
-    return fsPromise;
-  }
-
-  function isUnsafeFsPath(path) {
-    return /^[a-z][a-z0-9+.-]*:/i.test(path) || path.startsWith("//") || path.includes("\\");
-  }
-
-  function looksLikeFsPath(value) {
-    const path = String(value || "").trim();
-    return path.startsWith("/") || path.startsWith(".") || path.startsWith("~") || path.includes("/") || /^[a-z][a-z0-9+.-]*:/i.test(path);
-  }
-
-  function resolveFsPath(cwd, rawPath) {
-    let path = String(rawPath || "").trim();
-    if (path === "~") path = "/";
-    else if (path.startsWith("~/")) path = path.slice(1);
-    const parts = path.startsWith("/") ? [] : cwd.split("/").filter(Boolean);
-    for (const part of path.split("/")) {
-      if (!part || part === ".") continue;
-      if (part === "..") parts.pop();
-      else parts.push(part);
-    }
-    return "/" + parts.join("/");
-  }
-
-  function getFsNode(root, path) {
-    let node = root;
-    for (const part of path.split("/").filter(Boolean)) {
-      if (!node || node.t !== "d" || !Object.prototype.hasOwnProperty.call(node.c, part)) return null;
-      node = node.c[part];
-    }
-    return node;
-  }
-
-  function fsUrl(path, node) {
-    const suffix = node && node.t === "d" && path !== "/" ? "/" : "";
-    const url = new URL("." + path + suffix, SITE_ROOT_URL);
-    if (url.origin !== SITE_ROOT_URL.origin) throw new Error("same-origin paths only");
-    return url;
-  }
-
-  function formatFsSize(bytes) {
-    if (bytes < 1024) return `${bytes}B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}K`;
-    return `${(bytes / 1024 / 1024).toFixed(1)}M`;
-  }
-
-  function formatFsTime(iso) {
-    return iso ? iso.slice(0, 16).replace("T", " ") : "----------------";
-  }
-
-  function sortedFsEntries(node) {
-    return Object.keys(node.c).sort().map((name) => [name, node.c[name]]);
-  }
-
-  function fsNamePart(name, node) {
-    return node.t === "d" ? { kind: "dir", text: `${name}/` } : { text: name };
-  }
-
-  async function runFsCommand(windowId, name, args, cwd) {
-    const operands = args.filter((arg) => !arg.startsWith("-"));
-    const unsafe = operands.find(isUnsafeFsPath);
-    if (unsafe) return [{ kind: "error", text: `${name}: ${unsafe}: only paths on this site are allowed` }];
-    if (name === "pwd") return [{ kind: "output", text: cwd }];
-
-    const root = await loadFs();
-    if (name === "ls") return fsList(root, cwd, args);
-    if (name === "cd") return fsChangeDirectory(windowId, root, cwd, operands[0]);
-    if (name === "tree") return fsTree(root, cwd, args);
-    if (name === "cat") return fsCat(root, cwd, operands);
-    if (name === "open") return fsOpen(root, cwd, operands.join(" "));
-    return [];
-  }
-
-  function fsList(root, cwd, args) {
-    const long = args.some((arg) => /^-[a-z]*l/.test(arg));
-    const targets = args.filter((arg) => !arg.startsWith("-"));
-    const lines = [];
-    for (const target of targets.length ? targets : ["."]) {
-      const path = resolveFsPath(cwd, target);
-      const node = getFsNode(root, path);
-      if (!node) {
-        lines.push({ kind: "error", text: `ls: cannot access '${target}': No such file or directory` });
-        continue;
-      }
-      if (targets.length > 1) lines.push({ kind: "muted", text: `${path}:` });
-      const entries = node.t === "d" ? sortedFsEntries(node) : [[path.split("/").pop(), node]];
-      if (!entries.length) continue;
-      if (long) {
-        for (const [entryName, entry] of entries) {
-          const size = entry.t === "d" ? "-" : formatFsSize(entry.s);
-          const meta = `${entry.t === "d" ? "d" : "-"}r--r--r--  ${size.padStart(7)}  ${formatFsTime(entry.m)}  `;
-          lines.push({ kind: "output", parts: [{ kind: "muted", text: meta }, fsNamePart(entryName, entry)] });
-        }
-      } else {
-        const parts = [];
-        entries.forEach(([entryName, entry], index) => {
-          if (index) parts.push({ text: "  " });
-          parts.push(fsNamePart(entryName, entry));
-        });
-        lines.push({ kind: "output", parts });
-      }
-    }
-    return lines;
-  }
-
-  function fsChangeDirectory(windowId, root, cwd, target) {
-    const path = resolveFsPath(cwd, target || "/");
-    const node = getFsNode(root, path);
-    if (!node) return [{ kind: "error", text: `cd: no such directory: ${target}` }];
-    if (node.t !== "d") return [{ kind: "error", text: `cd: not a directory: ${target}` }];
-    updateWindowEverywhere(windowId, (windowNode) => ({ ...windowNode, terminalCwd: path }));
-    return [];
-  }
-
-  function fsTree(root, cwd, args) {
-    let depth = FS_TREE_DEPTH;
-    let target = ".";
-    for (let index = 0; index < args.length; index += 1) {
-      if (args[index] === "-L") {
-        depth = Math.min(FS_TREE_MAX_DEPTH, Math.max(1, Number(args[index + 1]) || FS_TREE_DEPTH));
-        index += 1;
-      } else if (!args[index].startsWith("-")) {
-        target = args[index];
-      }
-    }
-    const path = resolveFsPath(cwd, target);
-    const node = getFsNode(root, path);
-    if (!node) return [{ kind: "error", text: `tree: ${target}: No such file or directory` }];
-    if (node.t !== "d") return [{ kind: "output", text: path }];
-    const lines = [{ kind: "output", parts: [{ kind: "dir", text: path }] }];
-    const counts = { dirs: 0, files: 0 };
-    const walk = (dir, prefix, level) => {
-      const entries = sortedFsEntries(dir);
-      entries.forEach(([entryName, entry], index) => {
-        const last = index === entries.length - 1;
-        counts[entry.t === "d" ? "dirs" : "files"] += 1;
-        lines.push({ kind: "output", parts: [{ kind: "muted", text: `${prefix}${last ? "└── " : "├── "}` }, fsNamePart(entryName, entry)] });
-        if (entry.t === "d" && level < depth) walk(entry, `${prefix}${last ? "    " : "│   "}`, level + 1);
-      });
-    };
-    walk(node, "", 1);
-    lines.push({ kind: "muted", text: `${counts.dirs} directories, ${counts.files} files (depth ${depth})` });
-    return lines;
-  }
-
-  async function fsCat(root, cwd, operands) {
-    if (!operands.length) return [{ kind: "error", text: "Usage: cat <file>" }];
-    const lines = [];
-    for (const target of operands) {
-      const path = resolveFsPath(cwd, target);
-      const node = getFsNode(root, path);
-      const extension = path.includes(".") ? path.split(".").pop().toLowerCase() : "";
-      if (!node) {
-        lines.push({ kind: "error", text: `cat: ${target}: No such file or directory` });
-      } else if (node.t === "d") {
-        lines.push({ kind: "error", text: `cat: ${target}: Is a directory` });
-      } else if (!FS_TEXT_EXTENSIONS.has(extension)) {
-        lines.push({ kind: "error", text: `cat: ${target}: binary file (${extension || "no extension"}), try \`open ${target}\`` });
-      } else {
-        const response = await fetch(fsUrl(path, node), { cache: "no-cache", credentials: "same-origin" });
-        if (!response.ok) {
-          lines.push({ kind: "error", text: `cat: ${target}: HTTP ${response.status}` });
-          continue;
-        }
-        const buffer = await response.arrayBuffer();
-        const text = new TextDecoder("utf-8").decode(buffer.slice(0, FS_CAT_LIMIT)).replace(/\r?\n$/, "");
-        lines.push({ kind: "file", text });
-        if (buffer.byteLength > FS_CAT_LIMIT) {
-          lines.push({ kind: "muted", text: `-- truncated: showing ${formatFsSize(FS_CAT_LIMIT)} of ${formatFsSize(buffer.byteLength)}; \`open ${target}\` for the full file --` });
-        }
-      }
-    }
-    return lines;
-  }
-
-  function fsOpen(root, cwd, target) {
-    const path = resolveFsPath(cwd, target);
-    const node = getFsNode(root, path);
-    if (!node) return [{ kind: "error", text: `open: ${target}: No such file or directory` }];
-    const url = fsUrl(path, node);
-    const routed = FS_APP_PREFIXES.find(([prefix]) => (path + "/").startsWith(prefix));
-    if (routed) {
-      const app = Apps.getApp(routed[1]);
-      const existing = findWindowByAppId(app.id);
-      if (existing) {
-        navigateWindow(existing.windowNode.id, url.href);
-        focusWorkspaceWindow(existing.workspace, existing.windowNode.id);
-      } else {
-        launchApp({ ...app, iframeUrl: url.href });
-      }
-      return [{ kind: "output", text: `Opening ${url.pathname} in ${app.title}` }];
-    }
-    window.open(url.href, "_blank", "noopener");
-    return [{ kind: "output", text: `Opening ${url.pathname} in a new tab` }];
-  }
-
-  function appendTerminalLines(windowId, lines) {
-    const found = findWindowEverywhere(windowId);
-    if (!found) return;
-    setTerminalLines(windowId, [...(found.windowNode.terminalLines || []), ...lines]);
-  }
-
-  function handleTerminalKeydown(event) {
-    if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    const input = event.target.closest ? event.target.closest(".terminal-input") : null;
-    if (!input) return;
-    event.preventDefault();
-    const frame = input.closest(".window-frame");
-    const found = frame ? findWindowEverywhere(frame.dataset.windowId) : null;
-    if (!found) return;
-    completeTerminalInput(found.windowNode, input);
-  }
-
-  async function completeTerminalInput(node, input) {
-    const value = input.value;
-    const tokenStart = value.search(/\S*$/);
-    const token = value.slice(tokenStart);
-    const head = value.slice(0, tokenStart);
-    const isCommand = !head.trim();
-    let candidates;
-    let base;
-    let dirPart = "";
-
-    if (isCommand) {
-      base = token;
-      candidates = TERMINAL_COMMANDS.filter((name) => name.startsWith(token)).map((name) => ({ name, suffix: " " }));
-    } else {
-      if (isUnsafeFsPath(token)) return;
-      const root = await loadFs().catch(() => null);
-      if (!root) return;
-      const command = head.trim().split(/\s+/)[0].toLowerCase();
-      const slash = token.lastIndexOf("/");
-      dirPart = token === "~" ? "~/" : slash >= 0 ? token.slice(0, slash + 1) : "";
-      base = token === "~" ? "" : token.slice(slash + 1);
-      const dir = getFsNode(root, resolveFsPath(node.terminalCwd || "/", dirPart || "."));
-      if (!dir || dir.t !== "d") return;
-      candidates = sortedFsEntries(dir)
-        .filter(([name, entry]) => name.startsWith(base) && (command !== "cd" || entry.t === "d"))
-        .map(([name, entry]) => ({ name, suffix: entry.t === "d" ? "/" : " " }));
-    }
-
-    if (!candidates.length) return;
-    if (candidates.length === 1) {
-      input.value = head + dirPart + candidates[0].name + candidates[0].suffix;
-      return;
-    }
-    const common = candidates.reduce((prefix, item) => {
-      let length = 0;
-      while (length < prefix.length && prefix[length] === item.name[length]) length += 1;
-      return prefix.slice(0, length);
-    }, candidates[0].name);
-    if (common.length > base.length) {
-      input.value = head + dirPart + common;
-      return;
-    }
-    appendTerminalLines(node.id, [{ kind: "muted", text: candidates.map((item) => item.name + (item.suffix === "/" ? "/" : "")).join("  ") }]);
-  }
+  const terminalContext = {
+    apps: Apps,
+    getWindow: (windowId) => windows.get(windowId) || null,
+    updateWindow: (windowId, updater) => updateWindowPayload(windowId, updater),
+    setTerminalLines: (windowId, lines, options) => setTerminalLines(windowId, lines, options),
+    closeWindow: (windowId) => killWindow(windowId),
+    launchApp: (app, options) => launchApp(app, options),
+    findReusableWindowForApp: (app) => findReusableAppWindow(app),
+    findWindowForApp: (appType, appId) => core.windowForApp(appType, appId),
+    findWindow: (windowId) => core.findWindow(windowId),
+    navigateWindow: (windowId, url) => navigateWindow(windowId, url),
+    focusWorkspaceWindow: (workspace, windowId) => focusWorkspaceWindow(workspace, windowId),
+  };
 
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", setup);
+    document.addEventListener("DOMContentLoaded", boot);
   } else {
-    setup();
+    boot();
   }
 })();
