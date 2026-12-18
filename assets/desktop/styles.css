@@ -166,11 +166,22 @@ input {
   border-color: var(--accent-strong);
 }
 
+.status-pill[hidden] {
+  display: none;
+}
+
 .status-pill.is-offline,
 .status-pill.is-warn {
   color: #16120c;
   background: var(--warn);
   border-color: #d99431;
+}
+
+.status-pill.status-strip {
+  color: var(--accent);
+  border-color: #4d5f3e;
+  background: #1b2417;
+  cursor: help;
 }
 
 .desktop {
@@ -466,18 +477,28 @@ body.is-resizing-row * {
   position: absolute;
   display: flex;
   align-items: center;
-  height: 18px;
-  padding: 0 4px;
-  border: 1px solid #35402f;
-  border-radius: 4px;
-  background: rgba(12, 15, 11, 0.9);
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid #617a4d;
+  border-radius: 5px;
+  background: rgba(18, 24, 15, 0.96);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.5), inset 0 0 0 1px rgba(167, 212, 111, 0.12);
   pointer-events: auto;
 }
 
+.strip-scrollbar-label {
+  flex: 0 0 auto;
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 1;
+}
+
 .strip-scrollbar input[type="range"] {
+  flex: 1 1 auto;
   width: 100%;
-  height: 12px;
+  min-width: 0;
+  height: 14px;
   margin: 0;
   accent-color: var(--accent);
   cursor: ew-resize;

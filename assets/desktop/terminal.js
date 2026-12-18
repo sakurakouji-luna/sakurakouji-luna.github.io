@@ -113,6 +113,7 @@
       { kind: "output", text: "  Alt+Shift+Q      close focused window" },
       { kind: "output", text: "  Alt+Shift+G/V    set next split horizontal/vertical" },
       { kind: "output", text: "  Drag divider     resize split (focus handle + arrows also works)" },
+      { kind: "output", text: "  Shift+wheel      scroll strip columns horizontally" },
       { kind: "output", text: "  Alt+Shift+H/J/K/L move focus left/down/up/right" },
       { kind: "output", text: "  Tab              complete a command or path" },
       { kind: "output", text: "  Alt+1..9         switch workspace" },

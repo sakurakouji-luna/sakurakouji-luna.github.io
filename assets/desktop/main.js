@@ -19,8 +19,10 @@
   const splitHandleElements = new Map();
   const splitHandleStates = new Map();
   const lastFocusedOrder = new Map();
+  const lastStripOffsets = new Map();
   let lastActiveWindowId = null;
   let focusClock = 0;
+  let stripHintShown = false;
   let splitDrag = null;
   let shieldTimer = 0;
   let rofiOpen = false;
@@ -37,6 +39,7 @@
     elements.appsButton = document.getElementById("appsButton");
     elements.helpButton = document.getElementById("helpButton");
     elements.splitMode = document.getElementById("splitMode");
+    elements.stripStatus = document.getElementById("stripStatus");
     elements.networkStatus = document.getElementById("networkStatus");
     elements.batteryStatus = document.getElementById("batteryStatus");
     elements.clock = document.getElementById("clock");
@@ -1036,6 +1039,7 @@
     lastActiveWindowId = activeWindow;
     renderWorkspaces(snapshot.polybar);
     renderStatus(snapshot);
+    renderStripStatus(snapshot);
     renderWindows(snapshot);
     renderSplitHandles(snapshot.split_handles || []);
     renderStripScrollbars(snapshot.strips || []);
@@ -1071,6 +1075,41 @@
     const capsule = (snapshot.polybar.capsules || []).find((item) => item.id === "split");
     elements.splitMode.textContent = capsule ? capsule.label : snapshot.split_axis;
     elements.splitMode.classList.toggle("is-warn", Boolean(capsule && capsule.tone === "alert"));
+  }
+
+  function renderStripStatus(snapshot) {
+    if (!elements.stripStatus) return;
+    const overflowing = (snapshot.strips || []).filter((strip) => Number(strip.max_scroll) > 0.5);
+    if (!overflowing.length) {
+      elements.stripStatus.hidden = true;
+      elements.stripStatus.textContent = "";
+      delete elements.stripStatus.dataset.percent;
+      lastStripOffsets.clear();
+      return;
+    }
+    const primary = overflowing[0];
+    const percent = primary.max_scroll > 0
+      ? Math.round((primary.offset / primary.max_scroll) * 100)
+      : 0;
+    elements.stripStatus.hidden = false;
+    elements.stripStatus.textContent = `Strip ${percent}% ↔`;
+    elements.stripStatus.dataset.percent = String(percent);
+    elements.stripStatus.title = "Strip columns overflow horizontally — drag the bottom bar or Shift+wheel";
+    let offsetChanged = false;
+    for (const strip of overflowing) {
+      const previous = lastStripOffsets.get(strip.strip_id);
+      if (previous !== undefined && Math.abs(previous - strip.offset) > 0.5) {
+        offsetChanged = true;
+      }
+    }
+    lastStripOffsets.clear();
+    for (const strip of overflowing) {
+      lastStripOffsets.set(strip.strip_id, strip.offset);
+    }
+    if (offsetChanged && !stripHintShown) {
+      stripHintShown = true;
+      showToast("Strip columns hidden — drag the bottom bar or Shift+wheel");
+    }
   }
 
   function renderWindows(snapshot) {
@@ -1353,22 +1392,31 @@
         wrapper = document.createElement("div");
         wrapper.className = "strip-scrollbar";
         wrapper.dataset.stripId = stripId;
+        wrapper.title = "Drag to scroll strip columns (Shift+wheel over a column also scrolls)";
+        const label = document.createElement("span");
+        label.className = "strip-scrollbar-label";
+        label.setAttribute("aria-hidden", "true");
+        label.textContent = "↔";
         const input = document.createElement("input");
         input.type = "range";
         input.min = "0";
         input.step = "1";
         input.dataset.stripId = stripId;
-        input.setAttribute("aria-label", "Scroll strip");
-        wrapper.appendChild(input);
+        input.setAttribute("aria-label", "Scroll strip columns");
+        wrapper.append(label, input);
         elements.stripScrollbars.appendChild(wrapper);
         stripScrollbarElements.set(stripId, wrapper);
       }
       wrapper.style.left = `${strip.x}px`;
-      wrapper.style.top = `${Math.max(0, strip.y + strip.height - 18)}px`;
+      wrapper.style.top = `${Math.max(0, strip.y + strip.height - 22)}px`;
       wrapper.style.width = `${Math.max(48, strip.width)}px`;
       const input = wrapper.querySelector("input");
       const max = Math.max(0, Math.round(strip.max_scroll));
       input.max = String(max);
+      const percent = strip.max_scroll > 0
+        ? Math.round((strip.offset / strip.max_scroll) * 100)
+        : 0;
+      input.setAttribute("aria-valuetext", `${percent}%`);
       if (document.activeElement !== input) {
         input.value = String(Math.min(max, Math.max(0, Math.round(strip.offset))));
       }
