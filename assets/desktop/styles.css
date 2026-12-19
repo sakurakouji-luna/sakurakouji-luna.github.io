@@ -519,6 +519,10 @@ body.is-resizing-row * {
   background: #fff;
 }
 
+.window-frame:not(.is-active) .window-content iframe {
+  pointer-events: none;
+}
+
 .terminal-body {
   display: grid;
   grid-template-rows: minmax(0, 1fr) auto;

@@ -9,6 +9,7 @@
   const SAVE_DEBOUNCE_MS = 200;
   const MAX_PERSISTED_TERMINAL_LINES = 200;
   const SITE_HOST_ALIASES = new Set(["moe.st", "www.moe.st", "tsuki.su", "www.tsuki.su"]);
+  const ALLOWED_URL_PROTOCOLS = new Set(["http:", "https:", "file:"]);
 
   let core = null;
   let view = null;
@@ -20,6 +21,7 @@
   const splitHandleStates = new Map();
   const lastFocusedOrder = new Map();
   const lastStripOffsets = new Map();
+  const trappedSameOriginDocs = new WeakSet();
   let lastActiveWindowId = null;
   let focusClock = 0;
   let stripHintShown = false;
@@ -153,7 +155,9 @@
 
   function normalizeStoredWindow(item) {
     if (typeof item.appId !== "string" || typeof item.title !== "string") return null;
-    const iframeUrl = sanitizeStoredUrl(item.iframeUrl);
+    const rawIframeUrl = typeof item.iframeUrl === "string" ? item.iframeUrl : "";
+    const iframeUrl = sanitizeStoredUrl(rawIframeUrl);
+    if (rawIframeUrl.trim() && !iframeUrl) return null;
     return {
       title: item.title,
       appId: item.appId,
@@ -167,15 +171,26 @@
     };
   }
 
+  function isAllowedUrlObject(url) {
+    return Boolean(url && ALLOWED_URL_PROTOCOLS.has(url.protocol));
+  }
+
+  function parseAllowedUrl(rawUrl, baseUrl) {
+    if (rawUrl === null || rawUrl === undefined) return null;
+    const value = String(rawUrl).trim();
+    if (!value) return null;
+    try {
+      const parsed = new URL(value, baseUrl || window.location.href);
+      return isAllowedUrlObject(parsed) ? parsed : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
   function sanitizeStoredUrl(rawUrl) {
     if (typeof rawUrl !== "string" || !rawUrl) return "";
-    try {
-      const parsed = new URL(rawUrl, window.location.href);
-      if (!["http:", "https:", "file:"].includes(parsed.protocol)) return "";
-      return rawUrl;
-    } catch (error) {
-      return "";
-    }
+    const parsed = parseAllowedUrl(rawUrl, window.location.href);
+    return parsed ? parsed.href : "";
   }
 
   function serializeWindowPayload(windowId, payload) {
@@ -228,8 +243,18 @@
     const app = Apps.APP_REGISTRY.find((item) => item.id === params.get("app"));
     if (!app || app.kind !== "iframe") return;
     const path = params.get("path") || "";
-    const iframeUrl = /^\/(?!\/)[\w\-./%~]*$/.test(path) ? new URL(path, window.location.href).href : app.iframeUrl;
-    launchApp({ ...app, iframeUrl }, { silent: true });
+    const validPath = /^\/(?!\/)[\w\-./%~]*$/.test(path);
+    const iframeUrl = validPath ? new URL(path, window.location.href).href : app.iframeUrl;
+    const existing = app.reuseOnActivate !== false ? findReusableAppWindow(app) : null;
+    if (existing) {
+      let navigated = true;
+      if (validPath) navigated = navigateWindow(existing.id, iframeUrl);
+      if (navigated) {
+        focusWorkspaceWindow(existing.workspace, existing.id);
+        return;
+      }
+    }
+    launchApp({ ...app, iframeUrl }, { intent: "open", placement: "split", silent: true });
   }
 
   function bindEvents() {
@@ -240,10 +265,7 @@
     window.addEventListener("pointermove", handleSplitPointerMove, { passive: false });
     window.addEventListener("pointerup", handleSplitPointerUp);
     window.addEventListener("pointercancel", handleSplitPointerUp);
-    window.addEventListener("blur", () => {
-      if (splitDrag) finishSplitDrag();
-      if (!rofiOpen) activateShield(700);
-    });
+    window.addEventListener("blur", handleWindowBlur);
 
     elements.workspaceBar.addEventListener("click", (event) => {
       const button = event.target.closest("[data-workspace]");
@@ -395,6 +417,37 @@
     return view ? view.active_window : null;
   }
 
+  function shortcutCode(event) {
+    if (event.code) return event.code;
+    const key = String(event.key || "");
+    if (/^[1-9]$/.test(key)) return `Digit${key}`;
+    if (key === ",") return "Comma";
+    if (key === ".") return "Period";
+    if (/^[a-z]$/i.test(key)) return `Key${key.toUpperCase()}`;
+    return key;
+  }
+
+  function workspaceFromCode(code) {
+    const match = /^(?:Digit|Numpad)([1-9])$/.exec(code || "");
+    return match ? Number(match[1]) : 0;
+  }
+
+  function handleWindowBlur() {
+    if (splitDrag) finishSplitDrag();
+    window.setTimeout(() => {
+      if (!document.hasFocus()) {
+        if (!rofiOpen) activateShield(700);
+        return;
+      }
+      const active = document.activeElement;
+      if (active && active.tagName === "IFRAME") {
+        const frame = active.closest(".window-frame");
+        const windowId = frame ? frame.dataset.windowId : "";
+        if (windowId && windowId !== activeWindowId()) focusWindow(windowId);
+      }
+    }, 0);
+  }
+
   function handleGlobalKeydown(event) {
     if (rofiOpen) {
       if (event.key === "Escape") {
@@ -405,8 +458,8 @@
     }
 
     if (!event.altKey) return;
-    const key = event.key.toLowerCase();
-    const workspaceNumber = /^[1-9]$/.test(key) ? Number(key) : 0;
+    const code = shortcutCode(event);
+    const workspaceNumber = workspaceFromCode(code);
 
     if (workspaceNumber) {
       event.preventDefault();
@@ -423,20 +476,20 @@
     if (!event.shiftKey) return;
 
     const handled = {
-      enter: () => launchApp(Apps.getApp("terminal"), { intent: "open", placement: "split" }),
-      f: () => openRofi("launch"),
-      t: () => openRofi("tab"),
-      s: () => openRofi("strip"),
-      q: () => killWindow(activeWindowId()),
-      g: () => setSplitDirection("horizontal"),
-      v: () => setSplitDirection("vertical"),
-      h: () => focusByDirection("left"),
-      l: () => focusByDirection("right"),
-      j: () => focusByDirection("down"),
-      k: () => focusByDirection("up"),
-      ",": () => cycleActiveTab(-1),
-      ".": () => cycleActiveTab(1),
-    }[key];
+      Enter: () => launchApp(Apps.getApp("terminal"), { intent: "open", placement: "split" }),
+      KeyF: () => openRofi("launch"),
+      KeyT: () => openRofi("tab"),
+      KeyS: () => openRofi("strip"),
+      KeyQ: () => killWindow(activeWindowId()),
+      KeyG: () => setSplitDirection("horizontal"),
+      KeyV: () => setSplitDirection("vertical"),
+      KeyH: () => focusByDirection("left"),
+      KeyL: () => focusByDirection("right"),
+      KeyJ: () => focusByDirection("down"),
+      KeyK: () => focusByDirection("up"),
+      Comma: () => cycleActiveTab(-1),
+      Period: () => cycleActiveTab(1),
+    }[code];
 
     if (!handled) return;
     event.preventDefault();
@@ -446,16 +499,17 @@
   }
 
   function handleRofiKeydown(event) {
-    if (event.key === "ArrowDown") {
+    const code = event.code || event.key;
+    if (code === "ArrowDown") {
       event.preventDefault();
       moveRofiCursor(1);
-    } else if (event.key === "ArrowUp") {
+    } else if (code === "ArrowUp") {
       event.preventDefault();
       moveRofiCursor(-1);
-    } else if (event.key === "Enter") {
+    } else if (code === "Enter") {
       event.preventDefault();
       chooseRofiSelection({ newInstance: event.ctrlKey || event.metaKey });
-    } else if (event.key === "Escape") {
+    } else if (code === "Escape") {
       event.preventDefault();
       closeRofi();
     }
@@ -641,11 +695,9 @@
   function spawnCustomUrl(rawUrl, placement, target) {
     const url = normalizeUserUrl(rawUrl);
     if (!url) return;
-    let parsed;
-    try {
-      parsed = new URL(url, window.location.href);
-    } catch (error) {
-      showToast("Invalid URL", "alert");
+    const parsed = parseAllowedUrl(url, window.location.href);
+    if (!parsed) {
+      showToast("Unsupported URL scheme", "alert");
       return;
     }
     const targetPlacement = placement === "tab" || placement === "strip" ? placement : "split";
@@ -788,14 +840,23 @@
 
     let targetUrl;
     try {
-      targetUrl = normalizeNestedTargetUrl(new URL(normalizeUserUrl(rawUrl), node.iframeUrl), node.iframeUrl);
+      const parsed = parseAllowedUrl(normalizeUserUrl(rawUrl), node.iframeUrl);
+      if (!parsed) {
+        showToast("Unsupported URL scheme", "alert");
+        return false;
+      }
+      targetUrl = normalizeNestedTargetUrl(parsed, node.iframeUrl);
+      if (!isAllowedUrlObject(targetUrl)) {
+        showToast("Unsupported URL scheme", "alert");
+        return false;
+      }
     } catch (error) {
       showToast("Invalid URL", "alert");
       return false;
     }
 
-    const currentUrl = new URL(node.iframeUrl, window.location.href);
-    if (!isSameDomain(currentUrl, targetUrl)) {
+    const currentUrl = parseAllowedUrl(node.iframeUrl, window.location.href);
+    if (!currentUrl || !isSameDomain(currentUrl, targetUrl)) {
       showToast("Cross-origin nesting is not allowed", "alert");
       return false;
     }
@@ -846,7 +907,10 @@
   }
 
   function isSameDomain(currentUrl, targetUrl) {
-    if (currentUrl.protocol === "mailto:" || targetUrl.protocol === "mailto:") return false;
+    if (!isAllowedUrlObject(currentUrl) || !isAllowedUrlObject(targetUrl)) return false;
+    if (currentUrl.protocol === "file:" || targetUrl.protocol === "file:") {
+      return currentUrl.protocol === targetUrl.protocol && currentUrl.hostname === targetUrl.hostname;
+    }
     if (!currentUrl.hostname && !targetUrl.hostname) return true;
     return getCanonicalHost(currentUrl.hostname) === getCanonicalHost(targetUrl.hostname);
   }
@@ -1047,7 +1111,13 @@
   }
 
   function renderWorkspaces(polybar) {
-    const buttons = (polybar.tabs || []).map((tab) => {
+    const tabs = polybar.tabs || [];
+    const signature = tabs
+      .map((tab) => `${tab.workspace}:${tab.label}:${tab.active ? 1 : 0}:${tab.occupied ? 1 : 0}`)
+      .join("|");
+    if (elements.workspaceBar.dataset.signature === signature) return;
+    elements.workspaceBar.dataset.signature = signature;
+    const buttons = tabs.map((tab) => {
       const button = document.createElement("button");
       button.type = "button";
       button.className = [
@@ -1303,6 +1373,8 @@
       splitId: handle.split_id,
       index: handle.index,
       axis: handle.axis,
+      desktopLeft: desktopRect.left,
+      desktopTop: desktopRect.top,
       startPointer: handle.axis === "horizontal"
         ? event.clientX - desktopRect.left
         : event.clientY - desktopRect.top,
@@ -1316,7 +1388,17 @@
       minRatio: handle.min_ratio,
       maxRatio: handle.max_ratio,
       lastRatio: handle.ratio,
+      pointerId: event.pointerId,
+      captureTarget: null,
+      pendingClient: null,
+      frame: 0,
     };
+    try {
+      button.setPointerCapture(event.pointerId);
+      splitDrag.captureTarget = button;
+    } catch (error) {
+      // Pointer capture is best effort for synthetic or unsupported events.
+    }
     clearTimeout(shieldTimer);
     elements.interactionShield.classList.add("is-active");
     document.body.classList.add("is-resizing", handle.axis === "horizontal" ? "is-resizing-col" : "is-resizing-row");
@@ -1324,11 +1406,22 @@
 
   function handleSplitPointerMove(event) {
     if (!splitDrag || !core) return;
+    if (splitDrag.pointerId !== undefined && event.pointerId !== undefined && event.pointerId !== splitDrag.pointerId) return;
     event.preventDefault();
-    const desktopRect = elements.desktop.getBoundingClientRect();
+    splitDrag.pendingClient = { x: event.clientX, y: event.clientY };
+    if (splitDrag.frame) return;
+    splitDrag.frame = requestAnimationFrame(applySplitDrag);
+  }
+
+  function applySplitDrag() {
+    if (!splitDrag || !core) return;
+    splitDrag.frame = 0;
+    const pending = splitDrag.pendingClient;
+    if (!pending) return;
+    splitDrag.pendingClient = null;
     const pointer = splitDrag.axis === "horizontal"
-      ? event.clientX - desktopRect.left
-      : event.clientY - desktopRect.top;
+      ? pending.x - splitDrag.desktopLeft
+      : pending.y - splitDrag.desktopTop;
     const divider = splitDrag.startDivider + (pointer - splitDrag.startPointer);
     const origin = splitDrag.axis === "horizontal" ? splitDrag.rect.x : splitDrag.rect.y;
     const extent = splitDrag.axis === "horizontal" ? splitDrag.rect.width : splitDrag.rect.height;
@@ -1346,12 +1439,30 @@
     render();
   }
 
-  function handleSplitPointerUp() {
-    if (splitDrag) finishSplitDrag();
+  function handleSplitPointerUp(event) {
+    if (!splitDrag) return;
+    if (splitDrag.pointerId !== undefined && event && event.pointerId !== undefined && event.pointerId !== splitDrag.pointerId) return;
+    if (splitDrag.frame) {
+      cancelAnimationFrame(splitDrag.frame);
+      splitDrag.frame = 0;
+      applySplitDrag();
+    }
+    finishSplitDrag();
   }
 
   function finishSplitDrag() {
+    if (!splitDrag) return;
+    if (splitDrag.frame) cancelAnimationFrame(splitDrag.frame);
+    const captureTarget = splitDrag.captureTarget;
+    const pointerId = splitDrag.pointerId;
     splitDrag = null;
+    if (captureTarget && pointerId !== undefined) {
+      try {
+        if (captureTarget.hasPointerCapture(pointerId)) captureTarget.releasePointerCapture(pointerId);
+      } catch (error) {
+        // Ignore capture cleanup failures.
+      }
+    }
     deactivateShield();
     document.body.classList.remove("is-resizing", "is-resizing-col", "is-resizing-row");
   }
@@ -1432,6 +1543,7 @@
   function renderIframeContent(content, payload, windowId) {
     let iframe = content.querySelector("iframe");
     if (!iframe) {
+      delete content.dataset.terminalSignature;
       content.replaceChildren();
       iframe = document.createElement("iframe");
       iframe.loading = "eager";
@@ -1446,14 +1558,25 @@
     }
   }
 
-  function renderTerminalContent(content, payload, windowId) {
-    const revision = String(payload.terminalRevision || 0);
-    if (content.dataset.terminalRevision === revision) return;
-    content.dataset.terminalRevision = revision;
+  function createTerminalLineElement(line) {
+    const row = document.createElement("p");
+    row.className = `terminal-line terminal-${line.kind || "output"}`;
+    if (line.parts) {
+      for (const part of line.parts) {
+        const span = document.createElement("span");
+        if (part.kind) span.className = `terminal-${part.kind}`;
+        span.textContent = part.text;
+        row.appendChild(span);
+      }
+    } else {
+      row.textContent = line.text;
+    }
+    return row;
+  }
+
+  function createTerminalBody() {
     const terminal = document.createElement("div");
     terminal.className = "terminal-body";
-
-    const apps = Apps.APP_REGISTRY.filter((app) => app.kind !== "external");
     terminal.innerHTML = `
       <div class="terminal-scroll">
         <div class="terminal-output" aria-live="polite"></div>
@@ -1465,27 +1588,8 @@
         <input class="terminal-input" type="text" autocomplete="off" spellcheck="false" aria-label="Terminal command">
       </form>
     `;
-    const scroll = terminal.querySelector(".terminal-scroll");
-    const output = terminal.querySelector(".terminal-output");
-    terminal.querySelector(".terminal-prompt").textContent = `${payload.terminalCwd || "/"} $`;
-    const previousInput = content.querySelector(".terminal-input");
-    if (previousInput) terminal.querySelector(".terminal-input").value = previousInput.value;
-    for (const line of payload.terminalLines || []) {
-      const row = document.createElement("p");
-      row.className = `terminal-line terminal-${line.kind || "output"}`;
-      if (line.parts) {
-        for (const part of line.parts) {
-          const span = document.createElement("span");
-          if (part.kind) span.className = `terminal-${part.kind}`;
-          span.textContent = part.text;
-          row.appendChild(span);
-        }
-      } else {
-        row.textContent = line.text;
-      }
-      output.appendChild(row);
-    }
     const grid = terminal.querySelector(".terminal-grid");
+    const apps = Apps.APP_REGISTRY.filter((app) => app.kind !== "external");
     for (const app of apps) {
       const button = document.createElement("button");
       button.type = "button";
@@ -1497,26 +1601,98 @@
       button.querySelector("span:last-child").textContent = app.title;
       grid.appendChild(button);
     }
+    terminal.__wmRenderedLines = [];
+    return terminal;
+  }
 
-    content.replaceChildren(terminal);
-    requestAnimationFrame(() => {
-      scroll.scrollTop = Math.max(0, output.offsetTop + output.scrollHeight - scroll.clientHeight);
-      if (windowId === activeWindowId()) terminal.querySelector(".terminal-input").focus();
-    });
+  function renderTerminalContent(content, payload, windowId) {
+    const cwd = payload.terminalCwd || "/";
+    const revision = String(payload.terminalRevision || 0);
+    const signature = `${revision}|${cwd}`;
+    let terminal = content.querySelector(".terminal-body");
+    if (terminal && content.dataset.terminalSignature === signature) return;
+    content.dataset.terminalSignature = signature;
+
+    const fresh = !terminal;
+    if (fresh) {
+      terminal = createTerminalBody();
+      content.replaceChildren(terminal);
+    }
+
+    const scroll = terminal.querySelector(".terminal-scroll");
+    const output = terminal.querySelector(".terminal-output");
+    const prompt = terminal.querySelector(".terminal-form .terminal-prompt");
+    const input = terminal.querySelector(".terminal-input");
+    const expectedPrompt = `${cwd} $`;
+    if (prompt.textContent !== expectedPrompt) prompt.textContent = expectedPrompt;
+
+    const lines = Array.isArray(payload.terminalLines) ? payload.terminalLines : [];
+    const previousLines = terminal.__wmRenderedLines || [];
+    let outputChanged = false;
+    if (lines !== previousLines || output.childElementCount !== previousLines.length) {
+      let commonPrefix = 0;
+      while (
+        commonPrefix < previousLines.length &&
+        commonPrefix < lines.length &&
+        previousLines[commonPrefix] === lines[commonPrefix]
+      ) {
+        commonPrefix += 1;
+      }
+      if (output.childElementCount !== previousLines.length) {
+        output.replaceChildren();
+        commonPrefix = 0;
+      }
+      if (output.childElementCount > commonPrefix) {
+        while (output.childElementCount > commonPrefix) {
+          output.lastElementChild.remove();
+        }
+        outputChanged = true;
+      }
+      if (commonPrefix < lines.length) {
+        const fragment = document.createDocumentFragment();
+        for (let index = commonPrefix; index < lines.length; index += 1) {
+          fragment.appendChild(createTerminalLineElement(lines[index]));
+        }
+        output.appendChild(fragment);
+        outputChanged = true;
+      }
+      terminal.__wmRenderedLines = lines;
+    }
+
+    if (fresh || outputChanged) {
+      requestAnimationFrame(() => {
+        if (!scroll.isConnected) return;
+        scroll.scrollTop = Math.max(0, output.offsetTop + output.scrollHeight - scroll.clientHeight);
+        if (fresh && !rofiOpen && windowId === activeWindowId() && input.isConnected) {
+          input.focus();
+        }
+      });
+    }
   }
 
   function trapSameOriginLinks(iframe, windowId) {
     try {
       const doc = iframe.contentDocument;
-      if (!doc || doc.dataset.wmTrapAttached === "true") return;
-      doc.dataset.wmTrapAttached = "true";
+      if (!doc || trappedSameOriginDocs.has(doc)) return;
+      trappedSameOriginDocs.add(doc);
       doc.addEventListener("click", (event) => {
-        const anchor = event.target.closest ? event.target.closest("a[href]") : null;
+        const anchor = event.target && event.target.closest ? event.target.closest("a[href]") : null;
         if (!anchor) return;
         const target = (anchor.getAttribute("target") || "_self").toLowerCase();
         if (target && target !== "_self") return;
-        const targetUrl = normalizeNestedTargetUrl(new URL(anchor.getAttribute("href"), iframe.src), iframe.src);
-        const currentUrl = new URL(iframe.src, window.location.href);
+        const rawHref = anchor.getAttribute("href") || "";
+        if (!rawHref || rawHref.startsWith("#")) return;
+        const baseUri = doc.baseURI || iframe.src;
+        const currentUrl = parseAllowedUrl(baseUri, window.location.href);
+        if (!currentUrl) return;
+        let targetUrl;
+        try {
+          const parsed = parseAllowedUrl(rawHref, baseUri);
+          if (!parsed) return;
+          targetUrl = normalizeNestedTargetUrl(parsed, baseUri);
+        } catch (error) {
+          return;
+        }
         if (!isSameDomain(currentUrl, targetUrl)) {
           return;
         }
@@ -1531,6 +1707,8 @@
 
   function renderIcon(container, iconValue, fallback) {
     const value = iconValue || fallback || "AP";
+    if (container.dataset.iconValue === value) return;
+    container.dataset.iconValue = value;
     container.replaceChildren();
     if (/^(https?:)?\/\//i.test(value) || value.startsWith("./") || value.startsWith("/")) {
       const image = document.createElement("img");
@@ -1578,7 +1756,7 @@
   }
 
   function expireToasts() {
-    if (!core) return;
+    if (!core || !elements.toastRegion.childElementCount) return;
     let expired;
     try {
       expired = core.toastExpire(hostNowMs());
